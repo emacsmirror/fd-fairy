@@ -1,0 +1,82 @@
+#+TITLE: ewx M3 proof of concept
+
+This directory contains a *vendored, provisional* copy of =ewx/ewc.el= with
+the minimum changes needed to use =unix-domain-process= for Wayland file
+descriptor passing, plus a small xdg-shell shm demo and tests.
+
+It is not the future user-facing Wayland client.  The original =ewc= is a
+one-off prototype; this copy is here so M3 can be exercised end to end before
+we redesign the client API.
+
+* What changed relative to ewx
+
+- =ewc-connect= uses =make-unix-domain-process= instead of
+  =make-network-process=, and honors its optional SOCKET argument (the
+  original ignored it).
+- The filter receives =(PROC BYTES FDS)= and buffers partial messages until a
+  complete Wayland message is available.
+- Received descriptors are queued in arrival order by =ewc-filter= and
+  substituted for fd arguments by =ewc-event=.
+- =create-pool= (and other fd requests) extract the descriptor out of band and
+  send it with =SCM_RIGHTS= via =unix-domain-process-send=.
+- *Wayland fd arguments occupy zero bytes on the wire.*  The message size for
+  =wl_shm.create_pool= is 16 (object id + pool size), not 20.  This is the
+  detail that made the first live demo fail with "invalid wl_shm_pool size";
+  the scanner now models fd arguments with bindat's zero-width =unit= type.
+- =fixed= arguments decode as 32-bit integers; =array= arguments are
+  length-prefixed byte vectors (needed for =xdg_toplevel.configure=).
+- The string length calculation uses =bindat-idx= rather than the length
+  proc's return value; the latter is nil for messages ending in an =align=
+  field.
+- The duplicate =ewc-add-interface= definition is removed, and =->>= is
+  replaced by =thread-last= so the file no longer depends on dash.
+- =ewc-accept= and =ewc-disconnect= are added.
+
+The original =ewx= checkout is mounted read-only in this environment, hence the
+copy.  Diff this file against =ewx/ewc.el= to see the exact changes.
+
+* Tests
+
+#+begin_src shell
+maak test-ewc    # only the four ewc tests
+maak test        # module tests (14) + ewc tests (4)
+#+end_src
+
+The tests cover:
+
+- =create-pool= packing (16-byte message, fd returned separately);
+- a request carrying an fd over =SCM_RIGHTS= to a fixture Wayland server;
+- a split event message whose fd is substituted into the event arguments;
+- two complete messages arriving in one read.
+
+* Live shm demo
+
+#+begin_src shell
+maak demo
+# or, directly:
+UDP_MODULE=$PWD/target/debug/libprocess_send_message.so \
+  emacs -Q --batch -L . -L examples/ewx -l examples/ewx/ewc-shm-demo.el
+#+end_src
+
+It connects to =$WAYLAND_DISPLAY=, binds =wl_shm=, =wl_compositor=, and
+=xdg_wm_base=, creates a 320x200 ARGB8888 pool from a temp file, passes the fd
+with =SCM_RIGHTS=, creates a buffer and an xdg toplevel, waits for
+=configure=, and commits red/green pixels.  =EWC_DEMO_SECONDS= controls how
+long the window stays up (default 5).
+
+Verified against the running compositor on this machine:
+
+#+begin_example
+create-pool: pool=6 size=256000
+configured: serial=454
+committed: buffer=7 surface=8
+#+end_example
+
+* Limitations
+
+- Proof of concept: no cleanup of protocol objects, no input handling, no
+  scaling, no buffer release handling, no memfd helper (a temp file is used).
+- The =xdg_toplevel.configure= states array is decoded but ignored.
+- The =ewc= scanner still does not implement =fixed= fractional values or all
+  protocol arg types.
+- The file retains the original GPLv3 license and attribution.

@@ -615,7 +615,7 @@ Impossible: no =sendmsg=, no fd type, no =mmap=.
 
 * 11. Implementation status
 
-** M0, M1, and M2 are implemented (2026-11-03)
+** M0, M1, M2, and M3 are implemented (2026-11-03)
 
 Files:
 
@@ -627,7 +627,11 @@ Files:
 | =test/fixture_server.py= | Python =recvmsg= server that records bytes/fds (send tests) |
 | =test/fixture_sender.py= | Python sender for async receive tests (bytes, fd, text, chunks, idle) |
 | =test/unix-domain-process-test.el= | ERT tests for M0/M1/M2 |
-| =maak.scm= | =maak build= / =maak test= / =maak load= |
+| =examples/ewx/ewc.el= | Vendored ewc copy wired to =unix-domain-process= (M3 PoC) |
+| =examples/ewx/ewc-fd-test.el= | ERT tests for the ewc fd/stream changes |
+| =examples/ewx/fixture_create_pool_server.py= | Fixture Wayland server that records a =create-pool= fd |
+| =examples/ewx/ewc-shm-demo.el= | Live xdg-shell shm demo |
+| =maak.scm= | =maak build= / =maak test= / =maak test-ewc= / =maak load= |
 
 Async receive (M2) details:
 
@@ -653,21 +657,49 @@ Async receive (M2) details:
 - =unix-domain-process-accept= waits on the wakeup pipe and is the
   =accept-process-output= analogue.
 
+M3 details (ewx proof of concept):
+
+- =examples/ewx/ewc.el= is a vendored copy of the ewx prototype.  It connects
+  with =make-unix-domain-process=, buffers partial Wayland messages, and
+  sends/receives fds.
+- *Wayland fd arguments occupy zero bytes on the wire.*  A =wl_shm.create_pool=
+  message is 16 bytes (object id + size), not 20; the fd is entirely
+  =SCM_RIGHTS= ancillary data.  The scanner models fd arguments with bindat's
+  zero-width =unit= type.  This was verified against a native libwayland client
+  and fixed the "invalid =wl_shm_pool= size" rejection.
+- =fixed= arguments decode as raw 32-bit integers and =array= arguments as
+  length-prefixed byte vectors (needed for =xdg_toplevel.configure=).
+- String message lengths are taken from =bindat-idx= after the length proc,
+  not from its return value (a trailing =align= returns nil).
+- Other ewc fixes: honor the optional SOCKET argument to =ewc-connect=, replace
+  the dash dependency =->>=, remove the duplicate =ewc-add-interface=, and add
+  =ewc-accept= / =ewc-disconnect=.
+- The live demo binds =wl_shm=, =wl_compositor=, and =xdg_wm_base=, creates a
+  320x200 ARGB8888 pool from a temp file, passes the fd, creates a buffer and
+  an xdg toplevel, waits for =configure=, and commits.  It completed against
+  a running compositor:
+  =create-pool: pool=6 size=256000=, =configured: serial=454=,
+  =committed: buffer=7 surface=8=.
+
 Verified:
 
 - =cargo build=, =cargo check=, and =cargo clippy -D warnings= succeed.
-- =maak test= passes 14 ERT tests:
+- =maak test= passes 18 ERT tests (14 module + 4 ewc):
   - M1: a 1 MiB payload with NULs, fd send, close errors, fd lifecycle, 1000
     repeated fd sends without descriptor growth;
   - M2: 1 MiB received in arbitrary chunks; received fd content; buffer
     insertion; remote-close sentinel; close from inside a filter; filter error
     recovery; accept timeout; two interleaved processes; GC closes the socket
-    and wakeup pipe.
-- =unix-domain-process.el= byte-compiles cleanly.
+    and wakeup pipe;
+  - M3: create-pool packing, fd send to a fixture Wayland server, split event
+    with an fd, and multiple messages per read.
+- =unix-domain-process.el= and =examples/ewx/ewc.el= byte-compile cleanly.
+- =examples/ewx/ewc-shm-demo.el= completes against the live compositor.
 
-Still missing: M3 (ewc integration and the shm surface) and M4 hardening
-(=:nowait=, server/accept support, optional writer thread, backpressure
-tuning, portability).
+Still missing: a proper user-facing Wayland client (the current ewc copy is a
+proof of concept), input handling, buffer release, memfd/shm helpers, and M4
+hardening (=:nowait=, server/accept support, optional writer thread,
+backpressure tuning, portability).
 
 * 12. Decisions taken
 
@@ -683,7 +715,7 @@ tuning, portability).
 
 * 13. Immediate next steps
 
-1. Commit M2.
-2. M3: wire =ewc.el= (stream buffering + fd scanner argument) and attempt the
-   temp-file shm surface under =ews=.
-3. M4: harden as needed (nowait, writer thread, portability).
+1. Commit M3 (module, ewx PoC copy, tests, demo).
+2. Circle back to the proper Wayland client: redesign the user-facing API,
+   robustness, input handling, buffer lifecycle, and memfd helpers.
+3. M4: harden the module as needed (nowait, writer thread, portability).
