@@ -1,0 +1,667 @@
+#+TITLE: process-send-message — Design and Plan
+#+AUTHOR: Jo + Reasonix
+#+DATE: 2026-11-03
+#+STARTUP: overview
+#+OPTIONS: toc:2 num:nil
+
+* 1. Goal and non-goals
+
+** Goal
+
+Provide an Emacs dynamic module that exposes a process-like object for a
+connected =AF_UNIX=/=SOCK_STREAM= socket, with an API deliberately close to
+=make-network-process=, and the one capability Emacs's built-in process
+machinery lacks: sending and receiving =SCM_RIGHTS= control messages (file
+descriptors) alongside ordinary stream bytes.
+
+The immediate consumer is an Elisp wayland client such as that prototyped in
+=ewc=, the Wayland client in [[http://perma-curious.eu/repo-ewx/][ewx]]. Wayland needs out-of-band fds for at least:
+
+- =wl_shm.create_pool= (client -> compositor): the memfd/temp-file holding the
+  shared-memory pool, which is the blocker for allocating a =wl_buffer= for a
+  surface.
+- =wl_keyboard.keymap= (compositor -> client): the keymap fd.
+- =wl_data_offer.receive=, =wp_linux_dmabuf=, =wl_surface.damage_buffer= era
+  protocols, screenshots, etc.
+
+The module should be a generic Unix-domain transport, not a Wayland client.
+Wayland framing and protocol semantics stay in Elisp.
+
+** Non-goals (v1)
+
+- A Wayland protocol implementation, scanner, or shm drawing API.
+- A listening/accepting server (=:server t=). The Wayland client only needs
+  =connect=. This can be added later without changing the architecture.
+- Windows. =SCM_RIGHTS= and =open_channel= semantics are Unix-only.
+- Bit-for-bit compatibility with =make-network-process= (see §6.3).
+- Replacing Emacs's process objects globally. We cannot; see §3.1.
+
+* 2. Context: why the existing approach stops at fds
+
+=ewc-connect= currently does the right thing transport-wise:
+
+#+begin_src emacs-lisp
+(make-network-process
+ :name "emacs-wayland-client"
+ :remote socket-path
+ :coding 'binary
+ :family 'local
+ :filter (ewc-filter objects))
+#+end_src
+
+Emacs can connect to an =AF_UNIX= socket. What it cannot do is attach or
+receive ancillary data:
+
+- =process-send-string= calls =write()=; there is no Lisp-level =sendmsg=.
+- The reading side of Emacs's process code uses ordinary reads and does not
+  expose =SCM_RIGHTS= ancillary data to Lisp. On Linux, ancillary fds that are
+  not received with a control buffer are closed by the kernel, so they cannot
+  be recovered later.
+- =process-contact= has no =:fd= key.
+- Elisp has no fd type, no =sendmsg=, no =mmap=, and no =memfd_create=.
+
+=ewc.el= itself has a marker for this gap:
+
+#+begin_src emacs-lisp
+((or "fixed" "array" "fd")
+ ;; fd: file descriptor passed via msg_control -> can't be done in elisp
+ `((,name not-implemented)))
+#+end_src
+
+So the module must own the socket and the =sendmsg=/=recvmsg= loop. The design
+question is how to graft that onto Emacs's event loop and process semantics.
+
+* 3. Constraints discovered (and their consequences)
+
+** 3.1 A module cannot create or adopt a real Emacs process object
+
+The public module API (=emacs-module.h=) has no "make a process from this fd"
+call. There is no Lisp-level =add-read-fd= either (checked: =(fboundp
+'add-read-fd) => nil=). Reaching into =struct Lisp_Process= via Emacs's internal
+headers, or calling non-exported C functions, is version-locked ABI hacking
+and not a foundation for this project.
+
+*Consequence:* =make-unix-domain-process= returns a module-owned handle plus a
+Lisp facade object. It will not be a member of Emacs's process list, and
+built-in functions like =process-send-string=, =delete-process=, and
+=accept-process-output= will not work on it directly. The facade must provide
+equivalents (§6).
+
+** 3.2 Raw threads may not call Lisp, but =open_channel= lets them wake Emacs
+
+The Emacs Lisp manual (=Module Misc=) says of =open_channel=:
+
+#+begin_quote
+If successful, the return value will be a new file descriptor that you can use
+to write to the pipe. Unlike all other module functions, you can use the
+returned file descriptor from arbitrary threads, even if no module environment
+is active.
+#+end_quote
+
+This is the supported bridge. A Rust reader thread does =recvmsg= and writes
+one byte to the channel; Emacs runs the pipe process's filter on the main
+thread; the filter drains the module's queue and calls user Lisp code.
+
+*Consequences:*
+
+- All Lisp callbacks (filter, sentinel, buffer insertion) happen on the main
+  thread inside a pipe-process filter. That is exactly where Emacs normally
+  runs process filters, so quit/GC/error semantics are familiar.
+- Never stash =emacs_env*= across calls or use it from the reader thread.
+- The emacs crate 0.21 already exposes =Env::open_channel= returning a
+  =Write + Send + Sync= writer, so no raw FFI is needed for this bridge.
+
+** 3.3 The =emacs= crate's =#[defun]= has fixed arity
+
+The =#[defun]= macro generates fixed-arity wrappers.  It does not support
+=&rest= or =&optional=, and a parameter of type =&[Value]= does not compile: the
+macro treats it as an embedded =user-ptr= and calls
+=Value::into_ref<T: 'static>=, which requires =T: Sized=; =[Value]= is unsized.
+This was verified on =emacs= 0.21 and 0.23, both with and without the
+=emacs-28= feature (the feature changes the module API version, not argument
+parsing).  For example:
+
+#+begin_src text
+error[E0277]: the size for values of type `[Value<'_>]` cannot be known
+              at compilation time
+  = help: the trait `Sized` is not implemented for `[Value<'_>]`
+  = note: required by an implicit `Sized` bound in `Value::into_ref`
+#+end_src
+
+*But true variadic module functions are possible* by bypassing =#[defun]= and
+registering the function manually.  The module API has
+=emacs_variadic_function = -2=; =emacs::func::Manage::make_function= takes a
+=Range<usize>= and forwards both ends as =isize=, so =0..(usize::MAX - 1)=
+becomes =(0, -2)= on every platform:
+
+#+begin_src rust
+use std::os::raw::c_void;
+use emacs::func::{CallEnv, HandleCall, Manage};
+use emacs::{Env, Result};
+
+unsafe extern "C" fn variadic_entry(
+    raw_env: *mut emacs::raw::emacs_env,
+    nargs: isize,
+    args: *mut emacs::raw::emacs_value,
+    _data: *mut c_void,
+) -> emacs::raw::emacs_value {
+    let env = emacs::Env::new(raw_env);
+    // Emacs passes NULL when nargs == 0; CallEnv::raw_args calls
+    // slice::from_raw_parts(NULL, 0), so substitute a dangling pointer.
+    let args = if nargs == 0 {
+        std::ptr::NonNull::<emacs::raw::emacs_value>::dangling().as_ptr()
+    } else {
+        args
+    };
+    let call_env = CallEnv::new(env, nargs, args);
+    call_env.handle_call(|call_env| -> Result<String> {
+        Ok(format!("nargs={}", call_env.args().len()))
+    })
+}
+
+fn init(env: &Env) -> Result<()> {
+    let func = unsafe {
+        env.make_function(variadic_entry, 0..(usize::MAX - 1), "", std::ptr::null_mut())
+    }?;
+    env.fset("my-variadic-fn", func)?;
+    Ok(())
+}
+#+end_src
+
+Two caveats:
+
+- =CallEnv::new= is =#[doc(hidden)]= and =#[defun]= does not expose a
+  =&CallEnv= parameter, so this must be written as a raw =extern "C"= wrapper.
+- The null-args workaround above is required; without it, a zero-argument call
+  trips Rust's slice precondition check (or is UB in release builds).
+
+Consequences for this project: keep keyword parsing in the Elisp facade (§4.3).
+If we ever want =(make-unix-domain-process :key ...)= implemented directly in
+Rust, the manual registration above is the way, but it buys little over the
+facade and adds an unsafe entry point.  A small reusable helper would be
+reasonable if several variadic functions appear.
+
+
+** 3.4 Emacs 28 is the floor
+
+=open_channel= arrived in Emacs 28. The crate feature must be enabled:
+
+#+begin_src toml
+[dependencies]
+emacs = { version = "0.21", features = ["emacs-28"] }
+#+end_src
+
+** 3.5 Wayland fds are ordered, not position-tagged
+
+=SCM_RIGHTS= attaches a list of fds to a byte range, not to a particular wire
+argument. Wayland's wire format encodes an fd argument as a 32-bit placeholder
+and both ends consume fds from the ancillary list in argument order. A filter
+API must therefore preserve (a) byte order and (b) fd order, and must not
+reorder or drop fds relative to the bytes they arrived with. It does not need
+to know Wayland message boundaries.
+
+* 4. Architecture
+
+** 4.1 Split: Rust moves bytes and fds, Elisp owns Emacs semantics
+
+#+begin_example
+  Emacs main thread                                  Rust OS thread
+  ------------------                                 ---------------
+  command loop / timer / accept
+          |
+          v
+  pipe process filter  <---------- wakeup byte ------ reader thread
+          |                                          recvmsg(SCM_RIGHTS)
+          v                                                |
+  unix-domain-process--drain                               v
+          |                                        Mutex<VecDeque<Event>>
+          +--> up-recv  <-------------------------------+
+          |
+          +--> user :filter (proc bytes fds)
+          +--> insert into :buffer
+          +--> :sentinel on close/error
+
+  unix-domain-process-send --> up-send --> sendmsg(SCM_RIGHTS), serialized
+#+end_example
+
+Reasons for this split:
+
+- Emacs semantics (filters, sentinels, buffers, coding, errors) are natural in
+  Elisp and are much easier to keep faithful there than by calling back into
+  Lisp from Rust.
+- Rust never holds Lisp values in background threads. The only cross-thread
+  objects are the socket, the queue, and the =open_channel= writer.
+- The module's Lisp surface stays small and testable; the facade can evolve
+  without recompiling.
+
+** 4.2 Rust side: one connection actor
+
+#+begin_src rust
+struct Conn {
+    sock: Mutex<UnixStream>,              // send side + shutdown
+    queue: Mutex<VecDeque<Event>>,        // reader -> Lisp
+    wakeup: Mutex<Option<OwnedFd>>,       // set by up-start
+    reader: Mutex<Option<JoinHandle<()>>>,
+    state: Mutex<State>,                  // Open | Eof | Failed(String)
+    send_lock: Mutex<()>,                 // serialize sendmsg
+}
+
+enum Event {
+    Data(Vec<u8>, Vec<OwnedFd>),          // bytes + fds, in arrival order
+    Closed(Option<String>),               // clean EOF or error text
+}
+#+end_src
+
+Module functions (=up-*= is the internal prefix; the Lisp facade wraps them):
+
+| Function                            | Purpose                                              |
+|-------------------------------------+------------------------------------------------------|
+| =(up-connect path)=                 | =socket(AF_UNIX, SOCK_STREAM)= + =connect=; returns handle |
+| =(up-start handle pipe-process)=    | =open_channel(pipe)=, spawn reader thread            |
+| =(up-send handle bytes fds)=        | one =sendmsg= with =SCM_RIGHTS= (empty list = plain write) |
+| =(up-recv handle)=                  | pop one =Event=, or =nil=                            |
+| =(up-status handle)=                | ='open=, ='closed=, or =(error . text)=              |
+| =(up-close handle)=                 | =shutdown(SHUT_RDWR)=, join reader, close channel    |
+| =(up-open-file path)=               | =open(2)= -> fd handle (for the shm-via-file path)   |
+| =(up-fd-p obj)= / =(up-close-fd fd)= / =(up-fd-number fd)= | fd handle utilities         |
+
+Reader loop:
+
+1. =recvmsg= into a byte buffer with a control buffer, flags
+   =MSG_CMSG_CLOEXEC=.
+2. Zero bytes => push =Closed(None)=, wake, exit.
+3. Error => push =Closed(Some(err))=, wake, exit.
+4. Parse exactly the =SOL_SOCKET/SCM_RIGHTS= cmsgs, collect fds in order. If
+   =MSG_CTRUNC=, close every fd already parsed and report an error; never leak.
+5. Push =Data(bytes, fds)=, then write one byte to the wakeup fd. Use a
+   non-blocking write and ignore =EAGAIN= (a wakeup is already pending).
+
+Send path:
+
+- Build a =msghdr= with =SCM_RIGHTS= for the supplied fds, pass =MSG_NOSIGNAL=
+  to avoid =SIGPIPE= killing Emacs, and loop on partial writes. The control
+  message goes with the first chunk; Wayland associates fds in order, so
+  splitting the remaining bytes is harmless.
+- Serialize with =send_lock=. Use a blocking socket with =SO_SNDTIMEO= (e.g.
+  1 s) so a wedged compositor produces a Lisp error instead of hanging Emacs
+  forever. A writer thread is a later optimization (§9, M4).
+- fds passed to =up-send= remain owned by the caller. Received fds are owned by
+  the returned fd handle.
+
+** 4.3 Elisp facade: a cl-defstruct that behaves like a process
+
+#+begin_src emacs-lisp
+(cl-defstruct (unix-domain-process (:constructor unix-domain-process--make)
+                                   (:copier nil))
+  handle        ; Rust user-ptr
+  name
+  buffer
+  filter
+  sentinel
+  status        ; 'open | 'closed | 'connect | 'failed
+  socket-path
+  pipe          ; the make-pipe-process used for wakeups
+  plist         ; (process-get/put equivalents)
+  draining)     ; reentrancy guard
+#+end_src
+
+A cl-defstruct (rather than a bare user-ptr) gives readable printing,
+=unix-domain-process-p=, and room for Lisp-only slots. The Rust handle in the
+=handle= slot owns the socket; when the facade is GC'd, the handle's Rust
+finalizer runs and shuts the socket down.
+
+* 5. Lisp API
+
+** 5.1 Constructor
+
+#+begin_src emacs-lisp
+(make-unix-domain-process
+  :name "wayland-client"        ; optional, defaults to socket path
+  :service "/run/user/1000/wayland-0" ; or :socket-path; :family must be 'local if given
+  :buffer nil                   ; optional
+  :filter #'my-filter           ; (proc bytes fds), see §5.3
+  :sentinel #'my-sentinel       ; (proc event-string)
+  :coding 'binary               ; only binary/no-conversion accepted in v1
+  :noquery t                    ; accepted; the facade always closes on GC
+  :plist nil)                   ; optional initial process plist
+#+end_src
+
+Behavior:
+
+1. Validate keywords; reject unknown ones with a clear =error=.
+2. Create the Rust connection handle with =up-connect= (blocking connect; local
+   sockets are effectively instantaneous).
+3. Create the pipe process with =make-pipe-process :noquery t= and a filter
+   closure that captures the facade.
+4. =up-start= the handle, then return the facade with status ='open= and, if a
+   sentinel is set, call it with ="open\n"= (Emacs calls the sentinel with
+   ="open\n"= when a connection is established; for a blocking connect this is
+   synchronous).
+
+** 5.2 Operations
+
+| Facade function                              | Emacs analogue              |
+|----------------------------------------------+-----------------------------|
+| =(unix-domain-process-send proc bytes &optional fds)= | =process-send-string= |
+| =(unix-domain-process-close proc)=           | =delete-process=            |
+| =(unix-domain-process-accept proc &optional timeout)= | =accept-process-output= |
+| =(unix-domain-process-live-p proc)=          | =process-live-p=            |
+| =(unix-domain-process-status proc)=          | =process-status=            |
+| =(unix-domain-process-name proc)=            | =process-name=              |
+| =(unix-domain-process-buffer proc)=          | =process-buffer=            |
+| =(unix-domain-process-filter proc)=          | =process-filter=            |
+| =(setf (unix-domain-process-filter p) f)=    | =set-process-filter=        |
+| =(unix-domain-process-plist-get/put ...)=    | =process-get/put=           |
+
+=unix-domain-process-send= takes a unibyte string. =fds= is a list of fd
+handles (or raw integers, for tests and advanced use). All fds in one call are
+sent in one =sendmsg=, which is the natural unit for Wayland messages.
+
+** 5.3 Filter contract and the one deliberate deviation
+
+Emacs filters are called as =(FILTER PROC STRING)=. Ours is:
+
+#+begin_src emacs-lisp
+(funcall filter PROC BYTES FDS)
+#+end_src
+
+where =FDS= is the list of fd handles received in the same =recvmsg= chunk, in
+arrival order. This is the minimal way to preserve the byte/fd relationship
+without teaching the transport about Wayland framing.
+
+If =FDS= is non-nil, the filter owns those handles and must either keep them
+(GC closes them eventually) or close them explicitly with
+=unix-domain-process-close-fd=. If the process has no filter and only a buffer,
+received fds are closed immediately and the bytes are inserted; use a filter
+whenever the protocol can carry fds.
+
+The filter may be called with a partial Wayland message: stream chunk
+boundaries are arbitrary. The consumer (ewc) must buffer bytes and consume fds
+in argument order, exactly as libwayland's =wl_connection= does.
+
+* 6. Semantics, matching and differences
+
+** 6.1 What matches =make-network-process= closely
+
+- =:name=, =:buffer=, =:filter=, =:sentinel=, =:coding= (binary only),
+  =:noquery=, =:plist= keywords.
+- =:service PATH= with =:family 'local=; =:socket-path= as a friendlier alias.
+- A buffer with no filter receives output at the end (=insert= of a unibyte
+  string); a filter suppresses buffer insertion, as with Emacs processes.
+- Sentinel event strings: ="open\n"=, ="closed\n"=, ="connection broken by
+  remote peer\n"=, ="deleted\n"=.
+- Blocking connect, then asynchronous output delivery through Emacs's normal
+  process filter mechanism (including when Emacs is idle).
+- Errors are Lisp =error= signals carrying =errno= text.
+
+** 6.2 What is intentionally absent or different
+
+| Feature | Status |
+|---------+--------|
+| membership in =(process-list)= | no; not possible without core support |
+| =process-send-string=, =delete-process= | no; use the =unix-domain-process-*= functions |
+| =accept-process-output PROC= | use =unix-domain-process-accept=, which waits on the wakeup pipe |
+| =:coding= other than binary | rejected in v1; Wayland is binary |
+| =:nowait= | not in v1; local connects are immediate |
+| =:server t= / =:family= other than =local= | not in v1 |
+| =:log=, =:stderr=, =:command= | not applicable |
+| coding conversion / EOL conversion | none; bytes are bytes |
+
+** 6.3 Why not a real process object?
+
+Because the public module API cannot make one from an fd, and Emacs's process
+reader would discard incoming =SCM_RIGHTS= anyway. The honest choices are a
+facade (this design) or an Emacs core change (§10). Do not pretend the facade
+is a process: generic code that calls =process-live-p= on it should fail
+loudly, not silently misbehave.
+
+* 7. Lifecycle, safety, and failure modes
+
+** 7.1 Close paths
+
+1. =unix-domain-process-close=: idempotent. =shutdown(SHUT_RDWR)=, join the
+   reader (it exits on EOF/EBADF immediately), close the wakeup fd, delete the
+   pipe process, set status ='closed=, call the sentinel once (unless the
+   user's close is the cause, in which case Emacs's convention is ="deleted\n"=).
+2. Remote EOF: reader pushes =Closed(None)=; the drain calls the sentinel with
+   ="connection broken by remote peer\n"= (or ="closed\n"= for a clean
+   shutdown) and closes the pipe process.
+3. GC of the facade: the Rust handle's finalizer calls the same teardown. The
+   pipe process is still referenced by the facade's =pipe= slot, so it is
+   collected too; delete it explicitly in the finalizer path if possible.
+4. Emacs exit: OS closes fds; no Lisp needed.
+
+** 7.2 Reentrancy and errors
+
+- The drain loop sets a =draining= flag; a user filter that calls
+  =unix-domain-process-accept= or triggers another filter run returns
+  immediately instead of recursing. Remaining events are dispatched by the
+  outer loop or the next wakeup.
+- User filter errors propagate out of the pipe filter. Emacs reports them the
+  way it reports pipe-process filter errors. The queue is not lost; the next
+  wakeup drains it. Do not hold the queue lock while calling Lisp.
+- =up-recv= holds the Rust queue lock only for the pop; Lisp runs after it is
+  released.
+- A filter that closes the process is allowed; the close path must not join
+  the reader from inside a drain (or must use a short join). Simplest rule:
+  =up-close= sets state and shuts down, and the reader exit is observed on the
+  next drain; the destructor joins.
+- =SIGPIPE= is suppressed with =MSG_NOSIGNAL=.
+- Received fds use =MSG_CMSG_CLOEXEC= so they are not inherited by subprocesses.
+
+** 7.3 Backpressure
+
+The reader thread must not grow the queue without bound if Elisp is slow. v1:
+cap the queue (e.g. 4 MiB); when full, the reader blocks on a condition
+variable until =up-recv= drains below the cap. Because a wakeup byte is already
+pending, this cannot deadlock. Log/flag an overflow rather than dropping data.
+A custom message rate is far below this for Wayland in practice.
+
+** 7.4 fd ownership rules (write these down in the manual)
+
+- =up-send= never closes the fds it is given.
+- =up-recv= transfers ownership to the fd handle; GC closes it, or call
+  =unix-domain-process-close-fd= explicitly.
+- If the filter drops an fd handle, it is closed at the next GC; do not rely
+  on that for protocol correctness.
+- =up-open-file= returns a handle; the caller closes it after the send or
+  relies on GC.
+
+* 8. Wayland integration plan (Elisp)
+
+** 8.1 Transport swap
+
+Replace =ewc-connect='s =make-network-process= with
+=make-unix-domain-process=, moving =socket-path= to =:service=. The existing
+=:coding 'binary= and filter shape carry over, with the filter gaining a third
+argument.
+
+** 8.2 Stream buffering in ewc
+
+=ewc-event= currently assumes that each filter call contains whole messages and
+recurses over the chunk. With sockets that is not guaranteed (it was already
+not guaranteed with =make-network-process=, just unlikely for small messages).
+Add a per-connection unibyte buffer:
+
+1. Append the chunk to the pending buffer.
+2. While the buffer has at least 8 bytes and the header's length field <=
+   available bytes, parse and dispatch one message.
+3. Keep a per-connection FIFO of received fds. When the parser reaches an fd
+   argument, pop one fd handle from the FIFO.
+
+Because fds arrive in the same order as the fd arguments in the byte stream,
+this is exactly libwayland's model and works across arbitrary chunk
+boundaries.
+
+** 8.3 fd argument in the scanner
+
+=ewc-read-arg= currently emits =not-implemented= for type "fd". Change it to a
+32-bit placeholder (the wire format still has 4 bytes for an fd) plus metadata
+that the argument is an fd, then have the unpack step replace the placeholder
+with the next handle from the FIFO. The pack step must collect fd arguments
+out of band: change =ewc-pack= to return =(cons bytes fds)= and have
+=ewc-request= call =unix-domain-process-send= with both.
+
+** 8.4 shm path, two stages
+
+*Stage 1 (no new module API):* create a temp file, write the pixel bytes with
+=write-region=, open it with =unix-domain-process-open-file=, and pass that fd
+to =wl_shm.create_pool=. This works because =wl_shm= accepts a regular file,
+not only a memfd. Keep the path alive until the compositor has mmapped the
+pool, then unlink. This is enough to prove the whole chain end to end.
+
+*Stage 2 (performance/cleanliness):* add =unix-domain-process-make-shm= (=
+memfd_create=) and a way to fill it from Elisp. Options: a module function that
+copies a unibyte string into the memfd, or a persistent =mmap= handle with
+=shm-write= / =shm-fill=. Do this only after Stage 1 works; it is a separate
+concern from fd passing.
+
+** 8.5 Receive-fd validation
+
+Use =wl_keyboard.keymap= as the receive test: on keyboard enter, the compositor
+sends a keymap fd; verify that the fd is open, read the keymap text through it
+(via =/proc/self/fd/N=, but only for debugging: =open()= on a memfd via
+=/proc/self/fd= works and gives a new description), and close it. A custom
+fixture server can test this without a compositor.
+
+* 9. Milestones
+
+Each milestone ends with a runnable check. Keep test fixtures out of the repo:
+put the socket server and generated files under =$TMPDIR=.
+
+** M0 — Build hygiene and a loading module (≈ 0.5 day)
+
+- Fix =Cargo.toml=: =emacs = { version = "0.21", features = ["emacs-28"] }=,
+  edition 2021, add =libc= (or =nix=) for =sendmsg=/=recvmsg=.
+- Delete or rewrite the current =src/process.rs= (it does not compile: the
+  =UnixStream= is moved into the reader thread and also stored; a =String= is
+  called as a function; Lisp is called from the reader thread).
+- Add =maak.scm= with =build=, =load=, =test=, =clean= tasks that point Emacs
+  at the built =.so=.
+- Acceptance: =cargo build= succeeds; =emacs -Q --batch -L . -l test/smoke.el=
+  loads the module and calls a trivial function.
+
+** M1 — Synchronous transport and fd sending (≈ 1–2 days)
+
+- =up-connect=, =up-send=, =up-close=, =up-open-file=, fd handles.
+- =make-unix-domain-process= without async receive: connect, send, close.
+- Fixture server in Python (=socket.recvmsg= with =SCM_RIGHTS=).
+- Acceptance:
+  - server receives exactly the bytes sent, including a 1 MiB payload that
+    forces partial writes;
+  - server receives exactly the fds sent, and the file content read through
+    the fd matches;
+  - sending after close signals a clean Lisp error, not a crash;
+  - no fd leak across 1000 open/send/close cycles (count =/proc/self/fd=).
+
+** M2 — Asynchronous receive and the process facade (≈ 2–4 days)
+
+- Reader thread, =open_channel= wakeup, drain loop, filter/sentinel/buffer,
+  status, accept, close, GC finalizer, backpressure cap.
+- Acceptance (ERT, batch):
+  - server sends 1 MiB in odd-sized chunks; the filter reassembles correctly;
+  - a data message plus an fd is delivered as =(bytes fds)= with both intact;
+  - remote close calls the sentinel exactly once;
+  - closing from inside a filter does not deadlock or double-call the sentinel;
+  - a filter that signals does not wedge the pipe or leak the queue;
+  - Emacs stays responsive while the module is idle;
+  - =garbage-collect= on a dropped facade closes the socket (fd count returns
+    to baseline);
+  - two concurrent processes interleave correctly.
+
+** M3 — ewc integration and a real shm surface (≈ 2–4 days)
+
+- Stream buffering and fd arguments in ewc; transport swap.
+- Stage-1 shm via temp file; create pool/buffer, attach, commit.
+- Acceptance:
+  - nested under any wlroots compositor, a colored rectangle appears whose
+    pixels come from an Elisp-written buffer;
+  - the keymap receive-fd path works;
+  - 100 frames with no fd growth and stable CPU.
+
+** M4 — Hardening and packaging
+
+- Writer thread or non-blocking output queue (if blocking sends prove
+  annoying), =:nowait=, queue/backpressure tuning, error symbols, module
+  documentation, tests in CI, packaging (Guix/MELPA if desired), macOS
+  (=MSG_NOSIGNAL= is Linux; use =SO_NOSIGPIPE= there).
+- Optional: propose an Emacs core extension (§10) if the facade's seams hurt.
+
+* 10. Alternatives considered
+
+** 10.1 Patch Emacs core to adopt an fd as a process
+
+Add =make-process :fd= or an internal =make-process-from-fd=, plus a Lisp API for
+received fds (e.g. =process-receive-fds=). This would give real process
+semantics for free. It is also a much larger project: C changes, process list
+integration, coding systems, documentation, upstream review, and a solution
+for =SCM_RIGHTS= on the read path. It is maybe worth proposing upstream, but
+very unlikely as a path.
+
+** 10.2 A helper process that proxies bytes
+
+Because a fd can only cross a Unix socket via =SCM_RIGHTS=, and Emacs cannot
+receive =SCM_RIGHTS=, a proxy cannot hand fds back to Elisp. Dead end.
+
+** 10.3 Internal Emacs headers to grab =XPROCESS(proc)->infd=
+
+Compiling against a specific Emacs's =process.h= and reading the fd from a
+=make-network-process= object would let us send on Emacs's socket, but not
+receive ancillary data, and it breaks on every Emacs layout change. Rejected.
+
+** 10.4 Pure Elisp
+
+Impossible: no =sendmsg=, no fd type, no =mmap=.
+
+* 11. Implementation status
+
+** M0 and M1 are implemented (2026-11-03)
+
+Files:
+
+| File | Purpose |
+|------+---------|
+| =src/lib.rs= | Module init; exports internal functions as =up-*= |
+| =src/transport.rs= | connect, =sendmsg= with =SCM_RIGHTS=, close, fd handles |
+| =unix-domain-process.el= | Public facade: =make-unix-domain-process=, send, close, fd helpers |
+| =test/fixture_server.py= | Python =recvmsg= server that records bytes/fds |
+| =test/unix-domain-process-test.el= | ERT tests for M0/M1 |
+| =maak.scm= | =maak build= / =maak test= / =maak load= |
+
+Verified:
+
+- =cargo build= and =cargo check= succeed.
+- =maak test= passes 5 ERT tests:
+  - a 1 MiB payload containing NUL bytes arrives intact;
+  - one fd crosses =SCM_RIGHTS= and its content is readable on the server;
+  - sending after close signals a Lisp error;
+  - fd handles report a number, close idempotently, and reject reuse;
+  - 1000 repeated fd sends do not leak descriptors.
+- =unix-domain-process.el= byte-compiles cleanly.
+- The old =src/process.rs= sketch (moved =UnixStream=, Lisp calls from a raw
+  thread, unsupported =&[Value]= rest argument) has been removed.
+
+Still missing (M2): the reader thread, =open_channel= wakeup, filter delivery
+of incoming bytes/fds, sentinel on remote EOF/error, =accept=, and buffer
+insertion.  =:filter= and =:buffer= are accepted and stored but not yet
+exercised.
+
+* 12. Decisions taken
+
+1. *API home:* Rust transport + Elisp facade. The facade keeps Emacs semantics
+   in Lisp and avoids holding Lisp values in Rust.
+2. *v1 scope:* send-only first (M1), then async receive (M2).
+3. *fd representation:* opaque fd handles with GC close + explicit close.
+4. *shm mechanism:* temp file + =write-region= first, memfd helper later.
+5. *Emacs floor:* 28.2+ (matches ewx and =open_channel=).
+6. *Naming:* crate =process-send-message=, Lisp feature =unix-domain-process=.
+   Internal module functions are exported as =up-*= via the module macro's
+   =defun_prefix= and =separator= options.
+
+* 13. Immediate next steps
+
+1. Commit M0/M1.
+2. M2: reader thread, =open_channel= wakeup, drain loop, filter/sentinel/buffer,
+   status/accept, GC teardown, fd receive.
+3. Then wire =ewc.el= (stream buffering + fd scanner argument) and attempt the
+   temp-file shm surface.
