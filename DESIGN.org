@@ -108,7 +108,7 @@ thread; the filter drains the module's queue and calls user Lisp code.
   thread inside a pipe-process filter. That is exactly where Emacs normally
   runs process filters, so quit/GC/error semantics are familiar.
 - Never stash =emacs_env*= across calls or use it from the reader thread.
-- The emacs crate 0.21 already exposes =Env::open_channel= returning a
+- The emacs crate (0.21, and 0.23 as used now) already exposes =Env::open_channel= returning a
   =Write + Send + Sync= writer, so no raw FFI is needed for this bridge.
 
 ** 3.3 The =emacs= crate's =#[defun]= has fixed arity
@@ -188,7 +188,7 @@ reasonable if several variadic functions appear.
 
 #+begin_src toml
 [dependencies]
-emacs = { version = "0.21", features = ["emacs-28"] }
+emacs = { version = "0.23", features = ["emacs-28"] }
 #+end_src
 
 ** 3.5 Wayland fds are ordered, not position-tagged
@@ -531,7 +531,7 @@ put the socket server and generated files under =$TMPDIR=.
 
 ** M0 — Build hygiene and a loading module (≈ 0.5 day)
 
-- Fix =Cargo.toml=: =emacs = { version = "0.21", features = ["emacs-28"] }=,
+- Fix =Cargo.toml=: =emacs = { version = "0.23", features = ["emacs-28"] }=,
   edition 2021, add =libc= (or =nix=) for =sendmsg=/=recvmsg=.
 - Delete or rewrite the current =src/process.rs= (it does not compile: the
   =UnixStream= is moved into the reader thread and also stored; a =String= is
@@ -615,36 +615,59 @@ Impossible: no =sendmsg=, no fd type, no =mmap=.
 
 * 11. Implementation status
 
-** M0 and M1 are implemented (2026-11-03)
+** M0, M1, and M2 are implemented (2026-11-03)
 
 Files:
 
 | File | Purpose |
 |------+---------|
 | =src/lib.rs= | Module init; exports internal functions as =up-*= |
-| =src/transport.rs= | connect, =sendmsg= with =SCM_RIGHTS=, close, fd handles |
-| =unix-domain-process.el= | Public facade: =make-unix-domain-process=, send, close, fd helpers |
-| =test/fixture_server.py= | Python =recvmsg= server that records bytes/fds |
-| =test/unix-domain-process-test.el= | ERT tests for M0/M1 |
+| =src/transport.rs= | connect, =sendmsg=/=recvmsg= with =SCM_RIGHTS=, reader thread, queue, fd handles |
+| =unix-domain-process.el= | Public facade: constructor, filter/sentinel/buffer, accept, close, fd helpers |
+| =test/fixture_server.py= | Python =recvmsg= server that records bytes/fds (send tests) |
+| =test/fixture_sender.py= | Python sender for async receive tests (bytes, fd, text, chunks, idle) |
+| =test/unix-domain-process-test.el= | ERT tests for M0/M1/M2 |
 | =maak.scm= | =maak build= / =maak test= / =maak load= |
+
+Async receive (M2) details:
+
+- A reader thread blocks in =recvmsg=, parses =SCM_RIGHTS= with
+  =MSG_CMSG_CLOEXEC=, and pushes =(bytes, fds)= events onto a bounded queue
+  (4 MiB).  It never calls Lisp.
+- =open_channel= provides the wakeup pipe.  Writes are coalesced with a latch
+  (at most one pending byte), so a slow reader cannot fill the pipe or block
+  the reader.
+- The pipe filter drains the queue on the main thread and calls the user filter
+  with =(PROC BYTES FDS)=.  Filter errors are reported with =message= and do
+  not stop later output.  With no filter, bytes are inserted into =:buffer= and
+  received fds are closed.
+- Remote EOF/error is reported through =up-status=; the facade calls the
+  sentinel exactly once with ="connection broken by remote peer\n"=.  Local
+  close calls it with ="deleted\n"=.
+- The pipe process is mapped to its facade in a weak-value hash table
+  (=unix-domain-process--by-pipe=).  Emacs keeps processes globally, so a
+  strong filter closure would prevent the facade from ever being collected.
+- Teardown closes the socket before deleting the pipe.  The module writes one
+  final wakeup byte during teardown; deleting the pipe first would turn that
+  write into =SIGPIPE= and kill Emacs.  This ordering is deliberate.
+- =unix-domain-process-accept= waits on the wakeup pipe and is the
+  =accept-process-output= analogue.
 
 Verified:
 
-- =cargo build= and =cargo check= succeed.
-- =maak test= passes 5 ERT tests:
-  - a 1 MiB payload containing NUL bytes arrives intact;
-  - one fd crosses =SCM_RIGHTS= and its content is readable on the server;
-  - sending after close signals a Lisp error;
-  - fd handles report a number, close idempotently, and reject reuse;
-  - 1000 repeated fd sends do not leak descriptors.
+- =cargo build=, =cargo check=, and =cargo clippy -D warnings= succeed.
+- =maak test= passes 14 ERT tests:
+  - M1: a 1 MiB payload with NULs, fd send, close errors, fd lifecycle, 1000
+    repeated fd sends without descriptor growth;
+  - M2: 1 MiB received in arbitrary chunks; received fd content; buffer
+    insertion; remote-close sentinel; close from inside a filter; filter error
+    recovery; accept timeout; two interleaved processes; GC closes the socket
+    and wakeup pipe.
 - =unix-domain-process.el= byte-compiles cleanly.
-- The old =src/process.rs= sketch (moved =UnixStream=, Lisp calls from a raw
-  thread, unsupported =&[Value]= rest argument) has been removed.
 
-Still missing (M2): the reader thread, =open_channel= wakeup, filter delivery
-of incoming bytes/fds, sentinel on remote EOF/error, =accept=, and buffer
-insertion.  =:filter= and =:buffer= are accepted and stored but not yet
-exercised.
+Still missing: M3 (ewc integration and the shm surface) and M4 hardening
+(=:nowait=, server/accept support, optional writer thread, backpressure
+tuning, portability).
 
 * 12. Decisions taken
 
@@ -660,8 +683,7 @@ exercised.
 
 * 13. Immediate next steps
 
-1. Commit M0/M1.
-2. M2: reader thread, =open_channel= wakeup, drain loop, filter/sentinel/buffer,
-   status/accept, GC teardown, fd receive.
-3. Then wire =ewc.el= (stream buffering + fd scanner argument) and attempt the
-   temp-file shm surface.
+1. Commit M2.
+2. M3: wire =ewc.el= (stream buffering + fd scanner argument) and attempt the
+   temp-file shm surface under =ews=.
+3. M4: harden as needed (nowait, writer thread, portability).

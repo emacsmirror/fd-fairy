@@ -20,11 +20,15 @@
 (defconst udp-test--fixture
   (expand-file-name "fixture_server.py" udp-test--directory))
 
+(defconst udp-test--sender-fixture
+  (expand-file-name "fixture_sender.py" udp-test--directory))
+
 (defun udp-test--wait-for (predicate seconds)
-  "Wait until PREDICATE returns non-nil, up to SECONDS.  Return its value."
+  "Wait until PREDICATE returns non-nil, up to SECONDS.  Return its value.
+Process output (and therefore pipe filters) while waiting."
   (let ((deadline (+ (float-time) seconds)))
     (while (and (not (funcall predicate)) (< (float-time) deadline))
-      (sleep-for 0.01))
+      (accept-process-output nil 0.02))
     (funcall predicate)))
 
 (defun udp-test--start-server (socket-path result-path)
@@ -35,6 +39,34 @@
    :connection-type 'pipe
    :noquery t
    :buffer (generate-new-buffer " *udp-fixture*")))
+
+(defun udp-test--start-sender (socket-path &rest arguments)
+  "Start the Python sender fixture for SOCKET-PATH with ARGUMENTS."
+  (make-process
+   :name "udp-sender"
+   :command (append (list "python3" udp-test--sender-fixture socket-path)
+                    arguments)
+   :connection-type 'pipe
+   :noquery t
+   :buffer (generate-new-buffer " *udp-sender*")))
+
+(defmacro udp-test--with-sender (socket-path arguments &rest body)
+  "Run BODY with a sender fixture listening on SOCKET-PATH."
+  (declare (indent 2))
+  `(let ((server (apply #'udp-test--start-sender ,socket-path ,arguments)))
+     (unwind-protect
+         (progn
+           (should (udp-test--wait-for
+                    (lambda () (file-exists-p ,socket-path)) 5))
+           ,@body)
+       (when (process-live-p server)
+         (delete-process server)))))
+
+(defun udp-test--wait-closed (proc seconds)
+  "Wait until PROC's facade status is closed, up to SECONDS."
+  (udp-test--wait-for
+   (lambda () (eq (unix-domain-process-status proc) 'closed))
+   seconds))
 
 (defmacro udp-test--with-server (socket-path result-path &rest body)
   "Run BODY with the fixture server listening on SOCKET-PATH."
@@ -158,6 +190,228 @@
                 (should (= (alist-get 'bytes data) iterations))
                 (should (= (alist-get 'fd_count data) iterations))
                 (should (= (length (alist-get 'fd_contents data)) iterations))))))
+      (delete-directory dir t))))
+
+;;; M2: asynchronous receive
+
+(ert-deftest udp-async-large-bytes ()
+  "Reader thread delivers a large payload in arbitrary chunks."
+  (let* ((dir (make-temp-file "udp-test-" t))
+         (socket-path (expand-file-name "sock" dir))
+         (size 1048576)
+         (chunks nil))
+    (unwind-protect
+        (udp-test--with-sender socket-path (list "bytes" (number-to-string size))
+          (let ((proc (make-unix-domain-process
+                       :service socket-path
+                       :filter (lambda (_proc bytes _fds)
+                                 (push bytes chunks)))))
+            (unwind-protect
+                (progn
+                  (should (udp-test--wait-closed proc 10))
+                  (let ((received (apply #'concat (reverse chunks))))
+                    (should (= (length received) size))
+                    (should (> (length chunks) 10))
+                    (should (= (aref received 0) 0))
+                    (should (= (aref received 1000) (% 1000 251)))
+                    (should (= (aref received (1- size)) (% (1- size) 251)))))
+              (unix-domain-process-close proc))))
+      (delete-directory dir t))))
+
+(ert-deftest udp-async-receive-fd ()
+  "A received fd is delivered to the filter alongside its bytes."
+  (let* ((dir (make-temp-file "udp-test-" t))
+         (socket-path (expand-file-name "sock" dir))
+         (data-path (expand-file-name "shm" dir))
+         (got nil))
+    (unwind-protect
+        (progn
+          (udp-test--write-binary data-path "fd-content")
+          (udp-test--with-sender socket-path (list "fd" data-path)
+            (let ((proc (make-unix-domain-process
+                         :service socket-path
+                         :filter (lambda (_proc bytes fds)
+                                   (setq got (list bytes fds))))))
+              (unwind-protect
+                  (progn
+                    (should (udp-test--wait-closed proc 10))
+                    (should (equal (car got) "fd-payload"))
+                    (should (= (length (cadr got)) 1))
+                    (let* ((fd (car (cadr got)))
+                           (content
+                            (with-temp-buffer
+                              (set-buffer-multibyte nil)
+                              (insert-file-contents-literally
+                               (format "/proc/self/fd/%d"
+                                       (unix-domain-process-fd-number fd)))
+                              (buffer-string))))
+                      (should (equal content "fd-content"))
+                      (unix-domain-process-close-fd fd)))
+                (unix-domain-process-close proc))))
+      (delete-directory dir t)))))
+
+(ert-deftest udp-async-sentinel-remote-close ()
+  "Remote EOF calls the sentinel exactly once with the remote-close event."
+  (let* ((dir (make-temp-file "udp-test-" t))
+         (socket-path (expand-file-name "sock" dir))
+         (events nil))
+    (unwind-protect
+        (udp-test--with-sender socket-path (list "text" "bye" "0.05")
+          (let ((proc (make-unix-domain-process
+                       :service socket-path
+                       :sentinel (lambda (_proc event) (push event events)))))
+            (unwind-protect
+                (progn
+                  (should (udp-test--wait-closed proc 10))
+                  (should (equal (nreverse events)
+                                 '("open\n"
+                                   "connection broken by remote peer\n")))
+                  (should-not (unix-domain-process-live-p proc)))
+              (unix-domain-process-close proc))))
+      (delete-directory dir t))))
+
+(ert-deftest udp-async-close-from-filter ()
+  "Closing the process inside its own filter is safe and idempotent."
+  (let* ((dir (make-temp-file "udp-test-" t))
+         (socket-path (expand-file-name "sock" dir))
+         (events nil)
+         (closed nil)
+         (proc nil))
+    (unwind-protect
+        (udp-test--with-sender socket-path
+          (list "chunks" "one" "0.2" "two" "0")
+          (setq proc (make-unix-domain-process
+                      :service socket-path
+                      :sentinel (lambda (_proc event) (push event events))
+                      :filter (lambda (p _bytes _fds)
+                                (unless closed
+                                  (setq closed t)
+                                  (unix-domain-process-close p)))))
+          (should (udp-test--wait-for (lambda () closed) 10))
+          ;; Let the sender try its second write against the closed socket.
+          (accept-process-output nil 0.3)
+          (should (equal (nreverse events) '("open\n" "deleted\n")))
+          (should-not (unix-domain-process-live-p proc)))
+      (when (unix-domain-process-p proc)
+        (unix-domain-process-close proc))
+      (delete-directory dir t))))
+
+(ert-deftest udp-async-filter-error ()
+  "A signaling filter does not wedge the pipe or lose later output."
+  (let* ((dir (make-temp-file "udp-test-" t))
+         (socket-path (expand-file-name "sock" dir))
+         (calls 0)
+         (events nil))
+    (unwind-protect
+        (udp-test--with-sender socket-path
+          (list "chunks" "first" "0.2" "second" "0")
+          (let ((proc (make-unix-domain-process
+                       :service socket-path
+                       :sentinel (lambda (_proc event) (push event events))
+                       :filter (lambda (_proc _bytes _fds)
+                                 (setq calls (1+ calls))
+                                 (when (= calls 1)
+                                   (error "deliberate filter error"))))))
+            (unwind-protect
+                (progn
+                  (should (udp-test--wait-closed proc 10))
+                  (should (>= calls 2))
+                  (should (equal (nreverse events)
+                                 '("open\n"
+                                   "connection broken by remote peer\n"))))
+              (unix-domain-process-close proc))))
+      (delete-directory dir t))))
+
+(ert-deftest udp-async-accept-timeout ()
+  "`unix-domain-process-accept' honors its timeout while idle."
+  (let* ((dir (make-temp-file "udp-test-" t))
+         (socket-path (expand-file-name "sock" dir)))
+    (unwind-protect
+        (udp-test--with-sender socket-path (list "idle" "3")
+          (let ((proc (make-unix-domain-process :service socket-path)))
+            (unwind-protect
+                (let ((start (float-time)))
+                  (should-not (unix-domain-process-accept proc 0.1))
+                  (should (< (- (float-time) start) 1.0)))
+              (unix-domain-process-close proc))))
+      (delete-directory dir t))))
+
+(ert-deftest udp-async-two-processes ()
+  "Two processes deliver output independently and interleaved."
+  (let* ((dir (make-temp-file "udp-test-" t))
+         (a-socket (expand-file-name "a" dir))
+         (b-socket (expand-file-name "b" dir))
+         (a-data nil)
+         (b-data nil))
+    (unwind-protect
+        (let ((a-server (udp-test--start-sender
+                         a-socket "interleave" "A" "20" "0.01"))
+              (b-server (udp-test--start-sender
+                         b-socket "interleave" "B" "20" "0.01")))
+          (unwind-protect
+              (progn
+                (should (udp-test--wait-for
+                         (lambda () (and (file-exists-p a-socket)
+                                         (file-exists-p b-socket)))
+                         5))
+                (let ((a-proc (make-unix-domain-process
+                               :service a-socket
+                               :filter (lambda (_p bytes _fds)
+                                         (setq a-data (concat a-data bytes)))))
+                      (b-proc (make-unix-domain-process
+                               :service b-socket
+                               :filter (lambda (_p bytes _fds)
+                                         (setq b-data (concat b-data bytes))))))
+                  (unwind-protect
+                      (progn
+                        (should (udp-test--wait-closed a-proc 10))
+                        (should (udp-test--wait-closed b-proc 10))
+                        (should (equal a-data (make-string 20 ?A)))
+                        (should (equal b-data (make-string 20 ?B))))
+                    (unix-domain-process-close a-proc)
+                    (unix-domain-process-close b-proc))))
+            (when (process-live-p a-server) (delete-process a-server))
+            (when (process-live-p b-server) (delete-process b-server))))
+      (delete-directory dir t))))
+
+(ert-deftest udp-async-buffer ()
+  "With no filter, bytes are inserted into the process buffer."
+  (let* ((dir (make-temp-file "udp-test-" t))
+         (socket-path (expand-file-name "sock" dir))
+         (buffer (generate-new-buffer " *udp-output*")))
+    (unwind-protect
+        (progn
+          (with-current-buffer buffer
+            (set-buffer-multibyte nil))
+          (udp-test--with-sender socket-path (list "text" "buffered" "0.05")
+            (let ((proc (make-unix-domain-process
+                         :service socket-path
+                         :buffer buffer)))
+              (unwind-protect
+                  (progn
+                    (should (udp-test--wait-closed proc 10))
+                    (should (equal (with-current-buffer buffer (buffer-string))
+                                   "buffered")))
+                (unix-domain-process-close proc)))))
+      (kill-buffer buffer)
+      (delete-directory dir t))))
+
+(ert-deftest udp-async-gc-closes-socket ()
+  "Dropping a facade and GCing it closes the socket and the wakeup pipe."
+  (let* ((dir (make-temp-file "udp-test-" t))
+         (socket-path (expand-file-name "sock" dir)))
+    (unwind-protect
+        (udp-test--with-sender socket-path (list "idle" "3")
+          (let ((before (length (directory-files "/proc/self/fd"))))
+            (let ((proc (make-unix-domain-process :service socket-path)))
+              (unix-domain-process-put proc 'gc-test t)
+              (setq proc nil))
+            (garbage-collect)
+            (accept-process-output nil 0.1)
+            (garbage-collect)
+            (accept-process-output nil 0.1)
+            (should (<= (length (directory-files "/proc/self/fd"))
+                        (+ before 2)))))
       (delete-directory dir t))))
 
 (provide 'unix-domain-process-test)

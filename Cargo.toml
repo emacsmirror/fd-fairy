@@ -7,7 +7,7 @@ edition = "2021"
 crate-type = ["cdylib"]
 
 [dependencies]
-emacs = { version = "0.21", features = ["emacs-28"] }
+emacs = { version = "0.23", features = ["emacs-28"] }
 libc = "0.2"
 
 [profile.release]

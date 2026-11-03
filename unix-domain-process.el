@@ -8,20 +8,28 @@
 
 ;; A small facade over the `process-send-message' dynamic module, providing
 ;; `make-unix-domain-process': a process-like object for a connected AF_UNIX
-;; SOCK_STREAM socket that can send file descriptors as ancillary data.
+;; SOCK_STREAM socket that can send and receive file descriptors as ancillary
+;; data.
 ;;
-;; This is M1: the transport can connect, send (with fds), and close.  The
-;; asynchronous receive side (reader thread, filter/sentinel delivery for
-;; incoming data, accept-process-output equivalent) is M2.  The :filter and
-;; :sentinel keywords are accepted and stored now; :sentinel is called with
-;; "open\n" and "deleted\n", but :filter is not called for incoming data until
-;; M2.
+;; Architecture: the module owns the socket and a reader thread.  The reader
+;; pushes events onto a queue and writes one coalesced byte to a pipe process
+;; created here.  The pipe process's filter runs on Emacs's main thread, drains
+;; the queue, and calls the user's filter or inserts into the process buffer.
+;; Lisp is never called from the reader thread.
 ;;
-;; The public API deliberately mirrors `make-network-process' where it can:
+;; Usage:
 ;;
-;;   (make-unix-domain-process :name "wl" :service "/run/user/1000/wayland-0")
+;;   (setq proc (make-unix-domain-process
+;;               :name "wl"
+;;               :service "/run/user/1000/wayland-0"
+;;               :filter (lambda (proc bytes fds) ...)))
 ;;   (unix-domain-process-send proc bytes (list fd-handle))
+;;   (unix-domain-process-accept proc 0.1)
 ;;   (unix-domain-process-close proc)
+;;
+;; The filter receives (PROC BYTES FDS), where FDS is the list of fd handles
+;; received in the same read, in arrival order.  This is the one deliberate
+;; deviation from `make-network-process' filters.
 ;;
 ;; See DESIGN.org for the full design.
 
@@ -30,7 +38,11 @@
 (require 'cl-lib)
 
 (declare-function up-connect "process-send-message" (path))
+(declare-function up-start "process-send-message" (conn pipe-process))
 (declare-function up-send "process-send-message" (conn data fds))
+(declare-function up-recv "process-send-message" (conn))
+(declare-function up-clear-wakeup "process-send-message" (conn))
+(declare-function up-status "process-send-message" (conn))
 (declare-function up-close "process-send-message" (conn))
 (declare-function up-live-p "process-send-message" (conn))
 (declare-function up-open-file "process-send-message" (path))
@@ -48,6 +60,13 @@ When nil, the module is looked for in target/debug and target/release next to
 this file, and then in the value of the UDP_MODULE environment variable."
   :type '(choice (const nil) file)
   :group 'unix-domain-process)
+
+;; The pipe must not keep the process facade alive: Emacs keeps every process
+;; in a global list, so a strong reference from the pipe's filter to the facade
+;; would be a permanent cycle.  The pipe filter looks the facade up here, and
+;; the value is weak, allowing GC to collect a dropped facade.
+(defvar unix-domain-process--by-pipe (make-hash-table :test #'eq :weakness 'value)
+  "Map wakeup pipe processes to their `unix-domain-process' facades.")
 
 (defun unix-domain-process--module-candidates ()
   "Return candidate shared-library paths for the dynamic module."
@@ -74,18 +93,19 @@ this file, and then in the value of the UDP_MODULE environment variable."
 
 (cl-defstruct (unix-domain-process (:constructor unix-domain-process--make)
                                    (:copier nil))
-  "A connected AF_UNIX stream with optional file-descriptor passing.
+  "A connected AF_UNIX stream with file-descriptor passing.
 See `make-unix-domain-process'."
   (handle nil :documentation "Opaque Rust connection handle.")
   (name nil :documentation "Process name.")
   (buffer nil :documentation "Output buffer, or nil.")
-  (filter nil :documentation "Output filter (proc bytes fds); called from M2 on.")
+  (filter nil :documentation "Output filter (proc bytes fds).")
   (sentinel nil :documentation "Status-change sentinel (proc event).")
   (status nil :documentation "One of `open' or `closed'.")
+  (error nil :documentation "Error text after a failed connection, or nil.")
   (socket-path nil :documentation "The AF_UNIX path used to connect.")
-  (pipe nil :documentation "Wakeup pipe process (reserved for M2).")
+  (pipe nil :documentation "Wakeup pipe process.")
   (plist nil :documentation "Arbitrary properties, as in `process-get'.")
-  (draining nil :documentation "Reentrancy guard (reserved for M2)."))
+  (draining nil :documentation "Reentrancy guard for the drain loop."))
 
 (defun unix-domain-process--validate-function (_keyword value)
   "Signal an error unless VALUE is a function or nil."
@@ -100,8 +120,8 @@ Accepted keyword arguments:
   :name        NAME       Process name; defaults to the socket basename.
   :service     PATH       Socket path (alias: :socket-path, :remote).
   :buffer      BUFFER     Buffer or buffer name for output, or nil.
-  :filter      FUNCTION   Called as (FUNCTION PROC BYTES FDS).  In M1 this is
-                          stored but not called; asynchronous output is M2.
+  :filter      FUNCTION   Called as (FUNCTION PROC BYTES FDS) on the main
+                          thread.  FDS is a list of fd handles in arrival order.
   :sentinel    FUNCTION   Called as (FUNCTION PROC EVENT-STRING).
   :coding      CODING     Only `binary'/`no-conversion'/nil are accepted.
   :family      FAMILY     If given, must be `local'.
@@ -109,7 +129,8 @@ Accepted keyword arguments:
                           garbage collection regardless.
   :plist       PLIST      Initial `unix-domain-process-get' properties.
 
-Returns a `unix-domain-process' structure.  Connecting is synchronous."
+Returns a `unix-domain-process' structure.  Connecting is synchronous; incoming
+data is delivered asynchronously via the filter or buffer."
   (let ((name nil)
         (buffer nil)
         (filter nil)
@@ -168,9 +189,29 @@ Returns a `unix-domain-process' structure.  Connecting is synchronous."
                   :status 'open
                   :socket-path socket-path
                   :plist plist)))
-      (when sentinel
-        (funcall sentinel proc "open\n"))
+      (condition-case err
+          (let ((pipe (make-pipe-process
+                       :name (format " %s" name)
+                       :noquery t
+                       :filter #'unix-domain-process--pipe-filter)))
+            (setf (unix-domain-process-pipe proc) pipe)
+            (puthash pipe proc unix-domain-process--by-pipe)
+            (up-start handle pipe)
+            (when sentinel
+              (funcall sentinel proc "open\n")))
+        (error
+         (unix-domain-process--teardown proc)
+         (signal (car err) (cdr err))))
       proc)))
+
+(defun unix-domain-process--pipe-filter (pipe _string)
+  "Wakeup pipe filter: drain PIPE's associated unix-domain process.
+If the facade has been garbage-collected, delete the orphaned pipe."
+  (let ((proc (gethash pipe unix-domain-process--by-pipe)))
+    (if proc
+        (unix-domain-process--drain proc)
+      (when (process-live-p pipe)
+        (delete-process pipe)))))
 
 (defun unix-domain-process-live-p (proc)
   "Return non-nil if PROC is an open unix-domain process."
@@ -187,12 +228,109 @@ Returns a `unix-domain-process' structure.  Connecting is synchronous."
    (t (signal 'wrong-type-argument
               (list 'integer-or-fd-handle-p fd)))))
 
+(defun unix-domain-process--dispatch (proc bytes fds)
+  "Deliver BYTES and FDS to PROC's filter or buffer."
+  (let ((filter (unix-domain-process-filter proc))
+        (buffer (unix-domain-process-buffer proc)))
+    (cond
+     (filter
+      ;; Match Emacs's process-filter behavior: a filter error is reported but
+      ;; does not wedge the process or lose subsequent output.
+      (condition-case err
+          (funcall filter proc bytes fds)
+        (error
+         (message "unix-domain-process filter error: %S" err))))
+     ((buffer-live-p buffer)
+      (condition-case err
+          (with-current-buffer buffer
+            (save-excursion
+              (goto-char (point-max))
+              (insert bytes)))
+        (error
+         (message "unix-domain-process buffer error: %S" err)))
+      (mapc #'unix-domain-process-close-fd fds))
+     (t
+      (mapc #'unix-domain-process-close-fd fds)))))
+
+(defun unix-domain-process--teardown (proc)
+  "Delete PROC's wakeup pipe and close its socket.  Does not call the sentinel."
+  (let ((pipe (unix-domain-process-pipe proc))
+        (handle (unix-domain-process-handle proc)))
+    (setf (unix-domain-process-pipe proc) nil)
+    ;; Close the socket BEFORE deleting the pipe.  The module may write one
+    ;; final wakeup byte during teardown; deleting the pipe first would turn
+    ;; that write into SIGPIPE.
+    (when handle
+      (ignore-errors (up-close handle)))
+    (when pipe
+      (remhash pipe unix-domain-process--by-pipe)
+      (when (process-live-p pipe)
+        (delete-process pipe)))))
+
+(defun unix-domain-process--finish (proc status)
+  "Mark PROC closed because of remote EOF or error STATUS, and notify."
+  (unless (eq (unix-domain-process-status proc) 'closed)
+    (setf (unix-domain-process-status proc) 'closed)
+    (when (consp status)
+      (setf (unix-domain-process-error proc) (cdr status)))
+    (unix-domain-process--teardown proc)
+    (when (unix-domain-process-sentinel proc)
+      (funcall (unix-domain-process-sentinel proc) proc
+               "connection broken by remote peer\n")))
+  nil)
+
+(defun unix-domain-process--drain (proc)
+  "Drain PROC's receive queue and dispatch events.  Return non-nil if any."
+  (when (and (unix-domain-process-p proc)
+             (not (unix-domain-process-draining proc)))
+    (setf (unix-domain-process-draining proc) t)
+    (unwind-protect
+        (let ((handle (unix-domain-process-handle proc))
+              (received nil))
+          (when handle
+            (cl-labels
+                ((drain-events ()
+                   (let ((did nil))
+                     (cl-loop for event = (up-recv handle)
+                              while event
+                              do (setq did t)
+                              do (pcase event
+                                   (`(data ,bytes ,fds)
+                                    (unix-domain-process--dispatch
+                                     proc bytes fds))))
+                     did)))
+              (setq received (drain-events))
+              ;; Clear the coalesced wakeup latch.  If events raced in between
+              ;; the empty pop and the clear, drain them without waiting for a
+              ;; second wakeup.
+              (while (up-clear-wakeup handle)
+                (setq received (or (drain-events) received)))
+              ;; EOF and errors are reported by status, not by a queued event.
+              (let ((status (up-status handle)))
+                (unless (eq status 'open)
+                  (unix-domain-process--finish proc status)))))
+          received)
+      (setf (unix-domain-process-draining proc) nil))))
+
+(defun unix-domain-process-accept (proc &optional timeout)
+  "Wait for output on PROC, at most TIMEOUT seconds.
+Runs the filter or buffer insertion and returns non-nil if output arrived.
+This is the `accept-process-output' analogue for unix-domain processes."
+  (unless (unix-domain-process-p proc)
+    (signal 'wrong-type-argument (list 'unix-domain-process-p proc)))
+  (let* ((pipe (unix-domain-process-pipe proc))
+         (got (and pipe
+                   (process-live-p pipe)
+                   (accept-process-output pipe timeout))))
+    (or got (unix-domain-process--drain proc))))
+
 (defun unix-domain-process-send (proc data &optional fds)
   "Send DATA over PROC, attaching FDS to the same sendmsg call.
 
 DATA must be a unibyte string.  FDS is a list of fd handles (as returned by
-`unix-domain-process-open-file') or raw integer descriptors.  Ownership of the
-descriptors remains with the caller; this function does not close them.
+`unix-domain-process-open-file' or received by a filter) or raw integer
+descriptors.  Ownership of the descriptors remains with the caller; this
+function does not close them.
 
 There is no equivalent of `process-send-string' for this object; use this
 function instead."
@@ -212,12 +350,10 @@ function instead."
 
 Calls PROC's sentinel with \"deleted\\n\" if it was open."
   (when (unix-domain-process-p proc)
-    (let ((was-live (unix-domain-process-live-p proc)))
+    (let ((was-open (eq (unix-domain-process-status proc) 'open)))
       (setf (unix-domain-process-status proc) 'closed)
-      (let ((handle (unix-domain-process-handle proc)))
-        (when handle
-          (ignore-errors (up-close handle))))
-      (when (and was-live (unix-domain-process-sentinel proc))
+      (unix-domain-process--teardown proc)
+      (when (and was-open (unix-domain-process-sentinel proc))
         (funcall (unix-domain-process-sentinel proc) proc "deleted\n"))
       nil)))
 
