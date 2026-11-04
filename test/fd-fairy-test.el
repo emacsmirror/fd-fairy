@@ -1,5 +1,7 @@
 ;;; fd-fairy-test.el --- M1 tests -*- lexical-binding: t; -*-
 
+;; SPDX-License-Identifier: GPL-3.0-or-later
+
 ;;; Commentary:
 
 ;; Run with: maak test

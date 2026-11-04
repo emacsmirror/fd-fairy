@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
 //! Transport primitives for AF_UNIX stream processes with SCM_RIGHTS support.
 //!
 //! The public, process-like API lives in `fd-fairy.el`.  This module
