@@ -1,4 +1,4 @@
-;;; unix-domain-process-test.el --- M1 tests -*- lexical-binding: t; -*-
+;;; fd-fairy-test.el --- M1 tests -*- lexical-binding: t; -*-
 
 ;;; Commentary:
 
@@ -12,7 +12,7 @@
 
 (require 'ert)
 (require 'json)
-(require 'unix-domain-process)
+(require 'fd-fairy)
 
 (defconst udp-test--directory
   (file-name-directory (or load-file-name buffer-file-name)))
@@ -414,6 +414,6 @@ Process output (and therefore pipe filters) while waiting."
                         (+ before 2)))))
       (delete-directory dir t))))
 
-(provide 'unix-domain-process-test)
+(provide 'fd-fairy-test)
 
-;;; unix-domain-process-test.el ends here
+;;; fd-fairy-test.el ends here

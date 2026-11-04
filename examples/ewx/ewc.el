@@ -26,7 +26,7 @@
 ;; This is a wayland client implementation in elisp.
 ;;
 ;; VENDORED FOR M3: this file is a copy of ewx/ewc.el with the minimum
-;; changes needed to use `unix-domain-process' (fd passing) and to buffer
+;; changes needed to use `fd-fairy' (fd passing) and to buffer
 ;; partial Wayland messages.  It is a proof of concept, not the future
 ;; user-facing Wayland client.
 
@@ -90,7 +90,7 @@
 
 (require 'bindat)
 (require 'dom)
-(require 'unix-domain-process)
+(require 'fd-fairy)
 
 ;;; Read wayland xml protocols
 ;; enums are not implemented

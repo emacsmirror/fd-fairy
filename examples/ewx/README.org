@@ -1,7 +1,8 @@
 #+TITLE: ewx M3 proof of concept
+#+OPTIONS: ^:{}
 
 This directory contains a *vendored, provisional* copy of =ewx/ewc.el= with
-the minimum changes needed to use =unix-domain-process= for Wayland file
+the minimum changes needed to use =fd-fairy= for Wayland file
 descriptor passing, plus a small xdg-shell shm demo and tests.
 
 It is not the future user-facing Wayland client.  The original =ewc= is a
@@ -54,7 +55,7 @@ The tests cover:
 #+begin_src shell
 maak demo
 # or, directly:
-UDP_MODULE=$PWD/target/debug/libprocess_send_message.so \
+FD_FAIRY_MODULE=$PWD/target/debug/libfd_fairy.so \
   emacs -Q --batch -L . -L examples/ewx -l examples/ewx/ewc-shm-demo.el
 #+end_src
 

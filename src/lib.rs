@@ -6,9 +6,9 @@ emacs::plugin_is_GPL_compatible!();
 
 // `defun_prefix` and `separator` are empty so that the internal functions are
 // exported as `up-connect`, `up-send`, ... rather than being prefixed with the
-// crate name.  The public API lives in unix-domain-process.el.
+// crate name.  The public API lives in fd-fairy.el.
 #[emacs::module(
-    name = "process-send-message",
+    name = "fd-fairy",
     mod_in_name = false,
     defun_prefix = "",
     separator = ""

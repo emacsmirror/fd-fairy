@@ -1,9 +1,10 @@
 [package]
-name = "process-send-message"
+name = "emacs-fd-fairy"
 version = "0.1.0"
 edition = "2021"
 
 [lib]
+name = "fd_fairy"
 crate-type = ["cdylib"]
 
 [dependencies]

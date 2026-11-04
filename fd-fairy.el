@@ -1,12 +1,12 @@
-;;; unix-domain-process.el --- AF_UNIX processes with SCM_RIGHTS fd passing -*- lexical-binding: t; -*-
+;;; fd-fairy.el --- AF_UNIX processes with SCM_RIGHTS fd passing -*- lexical-binding: t; -*-
 
 ;; Copyright (C) 2026  Jo
 
-;; This file is part of process-send-message.
+;; This file is part of fd-fairy.
 
 ;;; Commentary:
 
-;; A small facade over the `process-send-message' dynamic module, providing
+;; A small facade over the `fd-fairy' dynamic module, providing
 ;; `make-unix-domain-process': a process-like object for a connected AF_UNIX
 ;; SOCK_STREAM socket that can send and receive file descriptors as ancillary
 ;; data.
@@ -37,29 +37,32 @@
 
 (require 'cl-lib)
 
-(declare-function up-connect "process-send-message" (path))
-(declare-function up-start "process-send-message" (conn pipe-process))
-(declare-function up-send "process-send-message" (conn data fds))
-(declare-function up-recv "process-send-message" (conn))
-(declare-function up-clear-wakeup "process-send-message" (conn))
-(declare-function up-status "process-send-message" (conn))
-(declare-function up-close "process-send-message" (conn))
-(declare-function up-live-p "process-send-message" (conn))
-(declare-function up-open-file "process-send-message" (path))
-(declare-function up-fd-number "process-send-message" (handle))
-(declare-function up-close-fd "process-send-message" (handle))
-(declare-function up-fd-p "process-send-message" (value))
+(declare-function up-connect "fd-fairy" (path))
+(declare-function up-start "fd-fairy" (conn pipe-process))
+(declare-function up-send "fd-fairy" (conn data fds))
+(declare-function up-recv "fd-fairy" (conn))
+(declare-function up-clear-wakeup "fd-fairy" (conn))
+(declare-function up-status "fd-fairy" (conn))
+(declare-function up-close "fd-fairy" (conn))
+(declare-function up-live-p "fd-fairy" (conn))
+(declare-function up-open-file "fd-fairy" (path))
+(declare-function up-fd-number "fd-fairy" (handle))
+(declare-function up-close-fd "fd-fairy" (handle))
+(declare-function up-fd-p "fd-fairy" (value))
 
-(defgroup unix-domain-process nil
+(defgroup fd-fairy nil
   "AF_UNIX processes with file-descriptor passing."
   :group 'processes)
 
-(defcustom unix-domain-process-module-file nil
-  "Absolute path to the process-send-message module, or nil.
+(defcustom fd-fairy-module-file nil
+  "Absolute path to the fd-fairy dynamic module, or nil.
 When nil, the module is looked for in target/debug and target/release next to
-this file, and then in the value of the UDP_MODULE environment variable."
+this file, then in FD_FAIRY_MODULE and the legacy UDP_MODULE environment
+variable."
   :type '(choice (const nil) file)
-  :group 'unix-domain-process)
+  :group 'fd-fairy)
+
+(defvaralias 'unix-domain-process-module-file 'fd-fairy-module-file)
 
 ;; The pipe must not keep the process facade alive: Emacs keeps every process
 ;; in a global list, so a strong reference from the pipe's filter to the facade
@@ -73,20 +76,21 @@ this file, and then in the value of the UDP_MODULE environment variable."
   (let* ((here (file-name-directory
                 (or load-file-name buffer-file-name default-directory)))
          (suffix (or module-file-suffix ".so"))
-         (name (concat "libprocess_send_message" suffix)))
+         (name (concat "libfd_fairy" suffix)))
     (delq nil
-          (list unix-domain-process-module-file
+          (list fd-fairy-module-file
+                (getenv "FD_FAIRY_MODULE")
                 (getenv "UDP_MODULE")
                 (expand-file-name (concat "target/debug/" name) here)
                 (expand-file-name (concat "target/release/" name) here)))))
 
 (defun unix-domain-process--load-module ()
-  "Load the process-send-message dynamic module if it is not loaded yet."
+  "Load the fd-fairy dynamic module if it is not loaded yet."
   (unless (fboundp 'up-connect)
     (let ((file (cl-find-if #'file-exists-p
                             (unix-domain-process--module-candidates))))
       (unless file
-        (error "Cannot find the process-send-message module; set `unix-domain-process-module-file' or UDP_MODULE"))
+        (error "Cannot find the fd-fairy module; set `fd-fairy-module-file' or FD_FAIRY_MODULE"))
       (module-load file))))
 
 (unix-domain-process--load-module)
@@ -386,6 +390,6 @@ Signals an error if the handle has already been closed."
         (plist-put (unix-domain-process-plist proc) prop value))
   value)
 
-(provide 'unix-domain-process)
+(provide 'fd-fairy)
 
-;;; unix-domain-process.el ends here
+;;; fd-fairy.el ends here

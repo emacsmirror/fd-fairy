@@ -4,7 +4,7 @@
 
 ;; Tests for the M3 proof of concept: the vendored ewc copy must buffer
 ;; partial Wayland messages and pass/receive file descriptors through the
-;; unix-domain-process module.
+;; fd-fairy module.
 ;;
 ;; Run with: maak test-ewc
 

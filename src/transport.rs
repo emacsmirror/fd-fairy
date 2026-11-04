@@ -1,6 +1,6 @@
 //! Transport primitives for AF_UNIX stream processes with SCM_RIGHTS support.
 //!
-//! The public, process-like API lives in `unix-domain-process.el`.  This module
+//! The public, process-like API lives in `fd-fairy.el`.  This module
 //! owns the socket, the reader thread, the queue, and the wakeup channel
 //! created with Emacs's `open_channel` (Emacs 28+).
 //!
@@ -581,7 +581,7 @@ fn up_start(env: &Env, conn: &Conn, pipe_process: Value<'_>) -> Result<()> {
 
     let shared = Arc::clone(&conn.shared);
     let reader = thread::Builder::new()
-        .name("unix-domain-process-reader".to_owned())
+        .name("fd-fairy-reader".to_owned())
         .spawn(move || read_loop(shared, stream))?;
     *reader_slot = Some(reader);
     Ok(())

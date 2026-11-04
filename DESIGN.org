@@ -1,8 +1,8 @@
-#+TITLE: process-send-message — Design and Plan
+#+TITLE: fd-fairy — Design and Plan
 #+AUTHOR: Jo + Reasonix
 #+DATE: 2026-11-03
 #+STARTUP: overview
-#+OPTIONS: toc:2 num:nil
+#+OPTIONS: toc:2 num:nil ^:{}
 
 * 1. Goal and non-goals
 
@@ -623,10 +623,10 @@ Files:
 |------+---------|
 | =src/lib.rs= | Module init; exports internal functions as =up-*= |
 | =src/transport.rs= | connect, =sendmsg=/=recvmsg= with =SCM_RIGHTS=, reader thread, queue, fd handles |
-| =unix-domain-process.el= | Public facade: constructor, filter/sentinel/buffer, accept, close, fd helpers |
+| =fd-fairy.el= | Public facade: constructor, filter/sentinel/buffer, accept, close, fd helpers |
 | =test/fixture_server.py= | Python =recvmsg= server that records bytes/fds (send tests) |
 | =test/fixture_sender.py= | Python sender for async receive tests (bytes, fd, text, chunks, idle) |
-| =test/unix-domain-process-test.el= | ERT tests for M0/M1/M2 |
+| =test/fd-fairy-test.el= | ERT tests for M0/M1/M2 |
 | =examples/ewx/ewc.el= | Vendored ewc copy wired to =unix-domain-process= (M3 PoC) |
 | =examples/ewx/ewc-fd-test.el= | ERT tests for the ewc fd/stream changes |
 | =examples/ewx/fixture_create_pool_server.py= | Fixture Wayland server that records a =create-pool= fd |
@@ -693,7 +693,7 @@ Verified:
     and wakeup pipe;
   - M3: create-pool packing, fd send to a fixture Wayland server, split event
     with an fd, and multiple messages per read.
-- =unix-domain-process.el= and =examples/ewx/ewc.el= byte-compile cleanly.
+- =fd-fairy.el= and =examples/ewx/ewc.el= byte-compile cleanly.
 - =examples/ewx/ewc-shm-demo.el= completes against the live compositor.
 
 Still missing: a proper user-facing Wayland client (the current ewc copy is a
@@ -709,9 +709,10 @@ backpressure tuning, portability).
 3. *fd representation:* opaque fd handles with GC close + explicit close.
 4. *shm mechanism:* temp file + =write-region= first, memfd helper later.
 5. *Emacs floor:* 28.2+ (matches ewx and =open_channel=).
-6. *Naming:* crate =process-send-message=, Lisp feature =unix-domain-process=.
-   Internal module functions are exported as =up-*= via the module macro's
-   =defun_prefix= and =separator= options.
+6. *Naming:* crate =emacs-fd-fairy= (library =fd_fairy=), Lisp feature
+   =fd-fairy=.  The public API keeps the descriptive =unix-domain-process-*=
+   names for continuity.  Internal module functions are exported as =up-*=
+   via the module macro's =defun_prefix= and =separator= options.
 
 * 13. Immediate next steps
 

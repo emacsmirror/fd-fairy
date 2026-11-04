@@ -8,7 +8,7 @@
 ;;
 ;; Run from this repository:
 ;;
-;;   UDP_MODULE=$PWD/target/debug/libprocess_send_message.so \
+;;   FD_FAIRY_MODULE=$PWD/target/debug/libfd_fairy.so \
 ;;     emacs -Q --batch -L . -L examples/ewx -l examples/ewx/ewc-shm-demo.el
 ;;
 ;; It uses WAYLAND_DISPLAY / XDG_RUNTIME_DIR from the environment.  The
