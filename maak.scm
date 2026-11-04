@@ -53,8 +53,8 @@
                    (module-path) emacs))))
 
 (define (guix)
-  "Build the guix package (this pulls from upstream)."
-  ($ (list (format #f "~a build -f guix.scm"
+  "Build the guix package (this builds pinned channels and pulls from upstream)."
+  ($ (list (format #f "~a time-machine -C channels.scm -- build -f guix.scm"
                    (or (getenv "GUIX") "guix")))))
 
 (define (clean)

@@ -59,13 +59,12 @@ target/debug/libfd_fairy.so
 
 Use =cargo build --release= for the optimized library.
 
-Use:
-
 #+begin_src shell
 maak guix
 #+end_src
 
-to build the pinned upstream release and output a guix store path.
+uses =guix time-machine= to build the pinned channels and upstream
+release, printing a guix store path.
 
 * Loading
 
