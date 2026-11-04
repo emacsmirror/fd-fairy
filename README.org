@@ -59,6 +59,14 @@ target/debug/libfd_fairy.so
 
 Use =cargo build --release= for the optimized library.
 
+Use:
+
+#+begin_src shell
+maak guix
+#+end_src
+
+to build the pinned upstream release and output a guix store path.
+
 * Loading
 
 Put this repository on =load-path= and load the facade:
@@ -68,8 +76,8 @@ Put this repository on =load-path= and load the facade:
 (require 'fd-fairy)
 #+end_src
 
-The facade searches for the library next to =fd-fairy.el= under
-=target/debug= and =target/release=.  If the library lives elsewhere, set:
+The facade searches next to =fd-fairy.el=, then in =target/debug= and
+=target/release=.  If the library lives elsewhere, set:
 
 #+begin_src emacs-lisp
 (setq fd-fairy-module-file "/path/to/libfd_fairy.so")

@@ -2,7 +2,7 @@
   #:declarative? #t
   #:use-module (ice-9 format)
   #:use-module (maak maak)
-  #:export (default all build test test-module test-ewc demo load clean))
+  #:export (default all build test test-module test-ewc demo load guix clean))
 
 ;;; fd-fairy build tasks
 
@@ -51,6 +51,11 @@
   (build)
   ($ (list (format #f "FD_FAIRY_MODULE=~a ~a -Q -L . -l fd-fairy.el"
                    (module-path) emacs))))
+
+(define (guix)
+  "Build the guix package (this pulls from upstream)."
+  ($ (list (format #f "~a build -f guix.scm"
+                   (or (getenv "GUIX") "guix")))))
 
 (define (clean)
   "Remove cargo build artifacts."
