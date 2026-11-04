@@ -416,6 +416,27 @@ Process output (and therefore pipe filters) while waiting."
                         (+ before 2)))))
       (delete-directory dir t))))
 
+
+(ert-deftest udp-write-fd-pwrite ()
+  "pwrite writes binary data at an offset without truncating the file."
+  (let* ((file (make-temp-file "udp-write-" nil ".data"))
+         (fd (unix-domain-process-open-file file)))
+    (unwind-protect
+        (progn
+          (let ((coding-system-for-write 'binary))
+            (write-region (make-string 8 0) nil file nil 'silent))
+          (should (= (unix-domain-process-write-fd
+                      fd (unibyte-string 1 2 3 4) 2)
+                     4))
+          (with-temp-buffer
+            (set-buffer-multibyte nil)
+            (insert-file-contents-literally file)
+            (should (equal (substring (buffer-string) 0 2) (make-string 2 0)))
+            (should (equal (substring (buffer-string) 2 6)
+                           (unibyte-string 1 2 3 4)))))
+      (unix-domain-process-close-fd fd)
+      (delete-file file))))
+
 (provide 'fd-fairy-test)
 
 ;;; fd-fairy-test.el ends here

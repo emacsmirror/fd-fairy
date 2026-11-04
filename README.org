@@ -139,6 +139,7 @@ Process operations:
 File descriptors:
 
 - =(unix-domain-process-open-file PATH)=
+- =(unix-domain-process-write-fd FD DATA &optional OFFSET)=
 - =(unix-domain-process-close-fd FD)=
 - =(unix-domain-process-fd-number FD)=
 - =(unix-domain-process-fd-p OBJECT)=
@@ -155,7 +156,7 @@ unbounded memory.
 * Testing
 
 #+begin_src shell
-maak test          # 14 module tests + 4 ewc fd-passing tests
+maak test          # 15 module tests + 4 ewc fd-passing tests
 maak test-module   # module tests only
 maak test-ewc      # vendored ewc proof-of-concept tests only
 #+end_src

@@ -439,6 +439,37 @@ impl FdHandle {
         }
     }
 
+    fn write_at(&self, data: &[u8], offset: i64) -> io::Result<usize> {
+        if offset < 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative file offset"));
+        }
+        let fd = self.number()?;
+        let mut written = 0usize;
+        while written < data.len() {
+            let remaining = &data[written..];
+            let ret = unsafe {
+                libc::pwrite(
+                    fd,
+                    remaining.as_ptr() as *const libc::c_void,
+                    remaining.len(),
+                    offset + written as i64,
+                )
+            };
+            if ret < 0 {
+                let error = io::Error::last_os_error();
+                if error.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(error);
+            }
+            if ret == 0 {
+                return Err(io::Error::new(io::ErrorKind::WriteZero, "pwrite wrote zero bytes"));
+            }
+            written += ret as usize;
+        }
+        Ok(written)
+    }
+
     fn number(&self) -> io::Result<RawFd> {
         if self.closed.load(Ordering::SeqCst) {
             Err(io::Error::new(
@@ -674,6 +705,13 @@ fn up_open_file(path: String) -> Result<FdHandle> {
         fd,
         closed: AtomicBool::new(false),
     })
+}
+
+/// Write DATA to the descriptor at OFFSET using pwrite.
+#[defun]
+fn up_write_fd(handle: &FdHandle, data: Value<'_>, offset: i64) -> Result<i64> {
+    let bytes = lisp_string_bytes(data)?;
+    Ok(handle.write_at(&bytes, offset)? as i64)
 }
 
 /// Return the raw descriptor number.  Intended for tests and debugging.

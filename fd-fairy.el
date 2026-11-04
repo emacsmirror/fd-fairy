@@ -61,6 +61,7 @@
 (declare-function up-close "fd-fairy" (conn))
 (declare-function up-live-p "fd-fairy" (conn))
 (declare-function up-open-file "fd-fairy" (path))
+(declare-function up-write-fd "fd-fairy" (handle data offset))
 (declare-function up-fd-number "fd-fairy" (handle))
 (declare-function up-close-fd "fd-fairy" (handle))
 (declare-function up-fd-p "fd-fairy" (value))
@@ -381,6 +382,18 @@ Calls PROC's sentinel with \"deleted\\n\" if it was open."
   "Open PATH read-write and return an owned fd handle.
 The descriptor is closed by `unix-domain-process-close-fd' or on GC."
   (up-open-file (expand-file-name path)))
+
+(defun unix-domain-process-write-fd (fd data &optional offset)
+  "Write DATA to FD at OFFSET using pwrite.  Return the number of bytes.
+DATA must be a unibyte string; OFFSET defaults to zero."
+  (unless (stringp data)
+    (signal 'wrong-type-argument (list 'stringp data)))
+  (when (multibyte-string-p data)
+    (signal 'wrong-type-argument (list 'unibyte-string-p data)))
+  (let ((offset (or offset 0)))
+    (unless (and (integerp offset) (>= offset 0))
+      (error "Invalid file offset %S" offset))
+    (up-write-fd fd data offset)))
 
 (defun unix-domain-process-fd-number (fd)
   "Return the integer descriptor number of FD.
