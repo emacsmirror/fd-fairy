@@ -96,6 +96,7 @@ variable."
           (list fd-fairy-module-file
                 (getenv "FD_FAIRY_MODULE")
                 (getenv "UDP_MODULE")
+                (expand-file-name name here)
                 (expand-file-name (concat "target/debug/" name) here)
                 (expand-file-name (concat "target/release/" name) here)))))
 

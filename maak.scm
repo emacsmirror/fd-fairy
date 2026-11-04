@@ -21,19 +21,22 @@
 
 (define (test-module)
   "Build the module and run the module's ERT suite."
-  (build)
+  (unless (getenv "FD_FAIRY_MODULE")
+    (build))
   ($ (list (format #f "FD_FAIRY_MODULE=~a ~a -Q --batch -L . -l ~a -f ert-run-tests-batch-and-exit"
-                   (module-path) emacs test-file))))
+                   (or (getenv "FD_FAIRY_MODULE") (module-path)) emacs test-file))))
 
 (define (test-ewc)
   "Build the module and run the vendored ewc FD-passing tests."
-  (build)
+  (unless (getenv "FD_FAIRY_MODULE")
+    (build))
   ($ (list (format #f "FD_FAIRY_MODULE=~a ~a -Q --batch -L . -L examples/ewx -l examples/ewx/ewc-fd-test.el -f ert-run-tests-batch-and-exit"
-                   (module-path) emacs))))
+                   (or (getenv "FD_FAIRY_MODULE") (module-path)) emacs))))
 
 (define (test)
   "Build the module and run both ERT suites."
-  (build)
+  (unless (getenv "FD_FAIRY_MODULE")
+    (build))
   (test-module)
   (test-ewc))
 
