@@ -1,6 +1,6 @@
 #+OPTIONS: ^:{}
 
-![fd-fairy](fd-fairy-p.png)
+[[file:fd-fairy-p.png][fd-fairy]]
 
 fd-fairy is an Emacs dynamic module for connected =AF_UNIX=/=SOCK_STREAM=
 sockets with =SCM_RIGHTS= file-descriptor passing.  It provides a
