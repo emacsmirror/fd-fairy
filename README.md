@@ -1,5 +1,6 @@
-
-[fd-fairy](fd-fairy-p.png)
+<div align="center">
+    <img src="./fd-fairy-p.png" alt="fd-fairy banner" width="100%" />
+</div>
 
 fd-fairy is an Emacs dynamic module for connected `AF_UNIX=/=SOCK_STREAM`
 sockets with `SCM_RIGHTS` file-descriptor passing.  It provides a
@@ -11,8 +12,6 @@ The module was built for a Wayland client, where `wl_shm.create_pool` and
 related protocols require passing shared-memory file descriptors over the
 Wayland socket, but the transport is protocol-agnostic.
 
-
-<a id="org1229f2e"></a>
 
 # Status
 
@@ -28,8 +27,6 @@ M4 hardening is still pending: `:nowait`, server/accept support, an optional
 writer thread, backpressure tuning, and portability work.  See `DESIGN.org`.
 
 
-<a id="orgdd2c349"></a>
-
 # Naming
 
 The project and Emacs feature are `fd-fairy`.  The Rust crate is
@@ -44,16 +41,12 @@ process.  For example:
     (unix-domain-process-accept ...)
 
 
-<a id="org4438cd8"></a>
-
 # Requirements
 
 -   Emacs 28.2 or newer (built with module support);
 -   a Rust toolchain with Cargo;
 -   `maak` for the repository tasks, or use `cargo` directly.
 
-
-<a id="orge1bf10d"></a>
 
 # Build
 
@@ -71,8 +64,6 @@ uses `guix time-machine` to build the pinned channels and upstream
 release, printing a guix store path.
 
 
-<a id="orgd0f4cba"></a>
-
 # Loading
 
 Put this repository on `load-path` and load the facade:
@@ -88,8 +79,6 @@ The facade searches next to `fd-fairy.el`, then in `target/debug` and
 or set the `FD_FAIRY_MODULE` environment variable.  The legacy
 `UDP_MODULE` variable is still accepted.
 
-
-<a id="org23c5293"></a>
 
 # Usage
 
@@ -114,8 +103,6 @@ or set the `FD_FAIRY_MODULE` environment variable.  The legacy
 `(PROC BYTES FDS)`; this is the one deliberate difference from
 `make-network-process` filters.  A sentinel receives `(PROC EVENT)`.
 
-
-<a id="org90f5aca"></a>
 
 # Public API
 
@@ -150,8 +137,6 @@ File descriptors:
 -   `(unix-domain-process-fd-p OBJECT)`
 
 
-<a id="org03284e3"></a>
-
 # Architecture
 
 The Rust module owns the socket and a reader thread.  The reader thread never
@@ -161,8 +146,6 @@ Emacs's main thread, drains the queue, and calls the user's filter or inserts
 into the process buffer.  A bounded queue keeps a slow Emacs from consuming
 unbounded memory.
 
-
-<a id="orgb55ab60"></a>
 
 # Testing
 
@@ -175,8 +158,6 @@ required.  `maak load` opens an Emacs with the facade loaded, and
 `maak demo` runs the live ewx Wayland shm demo.
 
 
-<a id="org83d5582"></a>
-
 # Examples and the Wayland client
 
 `examples/ewx/` contains a vendored, provisional copy of the `ewc` Wayland
@@ -187,8 +168,6 @@ The separate [elwl](https://git.gay/agnes-li/elwl) project is the Wayland client
 through its public Lisp API.
 
 
-<a id="org39f77fa"></a>
-
 # Limitations
 
 -   AF\_UNIX, `SOCK_STREAM`, and local family only.
@@ -198,8 +177,6 @@ through its public Lisp API.
 -   Received descriptors are owned by the caller; close them explicitly when
     possible.  They are also closed by GC if dropped.
 
-
-<a id="org1b2d8cb"></a>
 
 # License
 
@@ -212,8 +189,6 @@ It is distributed in the hope that it will be useful, but WITHOUT ANY
 WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR
 A PARTICULAR PURPOSE.  See the `COPYING` file for the full text.
 
-
-<a id="org7d71409"></a>
 
 # Design
 
