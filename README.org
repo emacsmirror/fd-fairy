@@ -4,7 +4,7 @@
 #+BEGIN_export html
 <div align="center">
     <img src="./fd-fairy-p.png" alt="fd-fairy banner" width="100%" />
-    <br>
+    <br><br><br>
 </div>
 #+END_export
 
