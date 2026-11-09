@@ -6,9 +6,10 @@ pub mod transport;
 
 emacs::plugin_is_GPL_compatible!();
 
-// `defun_prefix` and `separator` are empty so that the internal functions are
-// exported as `up-connect`, `up-send`, ... rather than being prefixed with the
-// crate name.  The public API lives in fd-fairy.el.
+// `defun_prefix` and `separator` are empty because the Rust functions carry
+// the explicit `fd_fairy_up_*` prefix.  The emacs crate maps underscores to
+// hyphens, exporting names such as `fd-fairy-up-connect`; the public process
+// API lives in fd-fairy.el.
 #[emacs::module(
     name = "fd-fairy",
     mod_in_name = false,

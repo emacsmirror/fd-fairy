@@ -12,9 +12,9 @@
 //!   queue and writes a single coalesced wakeup byte to the pipe process.  The
 //!   pipe process's filter drains the queue on the main thread.
 //! - Received descriptors are moved into `FdHandle` user-ptrs, which close them
-//!   on GC or by `up-close-fd`.
+//!   on GC or by `fd-fairy-up-close-fd`.
 //! - A bounded queue provides backpressure: the reader waits when 4 MiB are
-//!   queued, and is released by `up-recv` or by close.
+//!   queued, and is released by `fd-fairy-up-recv` or by close.
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
@@ -417,7 +417,7 @@ fn read_loop(shared: Arc<Shared>, stream: UnixStream) {
 /// A file descriptor owned by Lisp.
 ///
 /// The descriptor is closed when this handle is garbage-collected, or
-/// explicitly by `up-close-fd`.
+/// explicitly by `fd-fairy-up-close-fd`.
 pub struct FdHandle {
     fd: RawFd,
     closed: AtomicBool,
@@ -559,7 +559,7 @@ fn lisp_fd_list(fds: Value<'_>) -> Result<Vec<RawFd>> {
 
 /// Connect to an `AF_UNIX` stream socket at PATH.
 #[defun(user_ptr)]
-fn up_connect(path: String) -> Result<Conn> {
+fn fd_fairy_up_connect(path: String) -> Result<Conn> {
     let stream = UnixStream::connect(&path)?;
 
     // A wedged peer must not block Emacs forever in a synchronous send.
@@ -588,7 +588,7 @@ fn up_connect(path: String) -> Result<Conn> {
 
 /// Start the reader thread, using PIPE-PROCESS for wakeups.
 #[defun]
-fn up_start(env: &Env, conn: &Conn, pipe_process: Value<'_>) -> Result<()> {
+fn fd_fairy_up_start(env: &Env, conn: &Conn, pipe_process: Value<'_>) -> Result<()> {
     let mut reader_slot = conn.reader.lock().unwrap();
     if reader_slot.is_some() {
         return Err(io::Error::new(
@@ -625,7 +625,7 @@ fn up_start(env: &Env, conn: &Conn, pipe_process: Value<'_>) -> Result<()> {
 /// FDS is a list of integers; the Lisp facade converts fd handles first.
 /// The caller keeps ownership of the descriptors.
 #[defun]
-fn up_send(conn: &Conn, data: Value<'_>, fds: Value<'_>) -> Result<()> {
+fn fd_fairy_up_send(conn: &Conn, data: Value<'_>, fds: Value<'_>) -> Result<()> {
     if !conn.live() {
         return Err(io::Error::new(io::ErrorKind::NotConnected, "process is closed").into());
     }
@@ -640,7 +640,7 @@ fn up_send(conn: &Conn, data: Value<'_>, fds: Value<'_>) -> Result<()> {
 /// Returns `(data BYTES FDS)` where FDS is a list of owned fd handles, or nil
 /// when the queue is empty.
 #[defun]
-fn up_recv<'e>(env: &'e Env, conn: &Conn) -> Result<Value<'e>> {
+fn fd_fairy_up_recv<'e>(env: &'e Env, conn: &Conn) -> Result<Value<'e>> {
     let event = {
         let mut queue = conn.shared.queue.lock().unwrap();
         let event = queue.events.pop_front();
@@ -668,32 +668,32 @@ fn up_recv<'e>(env: &'e Env, conn: &Conn) -> Result<Value<'e>> {
 
 /// Clear the coalesced wakeup latch.  Returns true if more events are queued.
 #[defun]
-fn up_clear_wakeup(conn: &Conn) -> Result<bool> {
+fn fd_fairy_up_clear_wakeup(conn: &Conn) -> Result<bool> {
     Ok(conn.shared.clear_wakeup())
 }
 
 /// Return `open`, `closed`, or `(error . MESSAGE)`.
 #[defun]
-fn up_status<'e>(env: &'e Env, conn: &Conn) -> Result<Value<'e>> {
+fn fd_fairy_up_status<'e>(env: &'e Env, conn: &Conn) -> Result<Value<'e>> {
     conn.shared.status_value(env)
 }
 
 /// Close the connection.  Idempotent and safe to call from any Lisp code.
 #[defun]
-fn up_close(conn: &Conn) -> Result<()> {
+fn fd_fairy_up_close(conn: &Conn) -> Result<()> {
     conn.close();
     Ok(())
 }
 
 /// Return non-nil while the socket has not been closed.
 #[defun]
-fn up_live_p(conn: &Conn) -> Result<bool> {
+fn fd_fairy_up_live_p(conn: &Conn) -> Result<bool> {
     Ok(conn.live())
 }
 
 /// Open PATH and return an owned fd handle.
 #[defun(user_ptr)]
-fn up_open_file(path: String) -> Result<FdHandle> {
+fn fd_fairy_up_open_file(path: String) -> Result<FdHandle> {
     let c_path = CString::new(path).map_err(|_| {
         io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte")
     })?;
@@ -709,20 +709,20 @@ fn up_open_file(path: String) -> Result<FdHandle> {
 
 /// Write DATA to the descriptor at OFFSET using pwrite.
 #[defun]
-fn up_write_fd(handle: &FdHandle, data: Value<'_>, offset: i64) -> Result<i64> {
+fn fd_fairy_up_write_fd(handle: &FdHandle, data: Value<'_>, offset: i64) -> Result<i64> {
     let bytes = lisp_string_bytes(data)?;
     Ok(handle.write_at(&bytes, offset)? as i64)
 }
 
 /// Return the raw descriptor number.  Intended for tests and debugging.
 #[defun]
-fn up_fd_number(handle: &FdHandle) -> Result<i64> {
+fn fd_fairy_up_fd_number(handle: &FdHandle) -> Result<i64> {
     Ok(handle.number()? as i64)
 }
 
 /// Close an fd handle.  Idempotent.
 #[defun]
-fn up_close_fd(handle: &FdHandle) -> Result<()> {
+fn fd_fairy_up_close_fd(handle: &FdHandle) -> Result<()> {
     handle.close();
     Ok(())
 }
@@ -733,6 +733,6 @@ fn up_close_fd(handle: &FdHandle) -> Result<()> {
 /// public module API, so this accepts any user-ptr.  The facade only passes
 /// its own fd handles here.
 #[defun]
-fn up_fd_p(value: Value<'_>) -> Result<bool> {
+fn fd_fairy_up_fd_p(value: Value<'_>) -> Result<bool> {
     Ok(value.env.call("user-ptrp", (value,))?.is_not_nil())
 }

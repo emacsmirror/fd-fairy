@@ -215,13 +215,13 @@ to know Wayland message boundaries.
           v                                                |
   fd-fairy-process--drain                                  v
           |                                        Mutex<VecDeque<Event>>
-          +--> up-recv  <-------------------------------+
+          +--> fd-fairy-up-recv  <-------------------------+
           |
           +--> user :filter (proc bytes fds)
           +--> insert into :buffer
           +--> :sentinel on close/error
 
-  fd-fairy-process-send --> up-send --> sendmsg(SCM_RIGHTS), serialized
+  fd-fairy-process-send --> fd-fairy-up-send --> sendmsg(SCM_RIGHTS), serialized
 #+end_example
 
 Reasons for this split:
@@ -240,7 +240,7 @@ Reasons for this split:
 struct Conn {
     sock: Mutex<UnixStream>,              // send side + shutdown
     queue: Mutex<VecDeque<Event>>,        // reader -> Lisp
-    wakeup: Mutex<Option<OwnedFd>>,       // set by up-start
+    wakeup: Mutex<Option<OwnedFd>>,       // set by fd-fairy-up-start
     reader: Mutex<Option<JoinHandle<()>>>,
     state: Mutex<State>,                  // Open | Eof | Failed(String)
     send_lock: Mutex<()>,                 // serialize sendmsg
@@ -252,18 +252,18 @@ enum Event {
 }
 #+end_src
 
-Module functions (=up-*= is the internal prefix; the Lisp facade wraps them):
+Module functions (=fd-fairy-up-*= is the internal prefix; the Lisp facade wraps them):
 
 | Function                            | Purpose                                              |
 |-------------------------------------+------------------------------------------------------|
-| =(up-connect path)=                 | =socket(AF_UNIX, SOCK_STREAM)= + =connect=; returns handle |
-| =(up-start handle pipe-process)=    | =open_channel(pipe)=, spawn reader thread            |
-| =(up-send handle bytes fds)=        | one =sendmsg= with =SCM_RIGHTS= (empty list = plain write) |
-| =(up-recv handle)=                  | pop one =Event=, or =nil=                            |
-| =(up-status handle)=                | ='open=, ='closed=, or =(error . text)=              |
-| =(up-close handle)=                 | =shutdown(SHUT_RDWR)=, join reader, close channel    |
-| =(up-open-file path)=               | =open(2)= -> fd handle (for the shm-via-file path)   |
-| =(up-fd-p obj)= / =(up-close-fd fd)= / =(up-fd-number fd)= | fd handle utilities         |
+| =(fd-fairy-up-connect path)=                 | =socket(AF_UNIX, SOCK_STREAM)= + =connect=; returns handle |
+| =(fd-fairy-up-start handle pipe-process)=    | =open_channel(pipe)=, spawn reader thread            |
+| =(fd-fairy-up-send handle bytes fds)=        | one =sendmsg= with =SCM_RIGHTS= (empty list = plain write) |
+| =(fd-fairy-up-recv handle)=                  | pop one =Event=, or =nil=                            |
+| =(fd-fairy-up-status handle)=                | ='open=, ='closed=, or =(error . text)=              |
+| =(fd-fairy-up-close handle)=                 | =shutdown(SHUT_RDWR)=, join reader, close channel    |
+| =(fd-fairy-up-open-file path)=               | =open(2)= -> fd handle (for the shm-via-file path)   |
+| =(fd-fairy-up-fd-p obj)= / =(fd-fairy-up-close-fd fd)= / =(fd-fairy-up-fd-number fd)= | fd handle utilities         |
 
 Reader loop:
 
@@ -285,7 +285,7 @@ Send path:
 - Serialize with =send_lock=. Use a blocking socket with =SO_SNDTIMEO= (e.g.
   1 s) so a wedged compositor produces a Lisp error instead of hanging Emacs
   forever. A writer thread is a later optimization (§9, M4).
-- fds passed to =up-send= remain owned by the caller. Received fds are owned by
+- fds passed to =fd-fairy-up-send= remain owned by the caller. Received fds are owned by
   the returned fd handle.
 
 ** 4.3 Elisp facade: a cl-defstruct that behaves like a process
@@ -329,11 +329,11 @@ finalizer runs and shuts the socket down.
 Behavior:
 
 1. Validate keywords; reject unknown ones with a clear =error=.
-2. Create the Rust connection handle with =up-connect= (blocking connect; local
+2. Create the Rust connection handle with =fd-fairy-up-connect= (blocking connect; local
    sockets are effectively instantaneous).
 3. Create the pipe process with =make-pipe-process :noquery t= and a filter
    closure that captures the facade.
-4. =up-start= the handle, then return the facade with status ='open= and, if a
+4. =fd-fairy-up-start= the handle, then return the facade with status ='open= and, if a
    sentinel is set, call it with ="open\n"= (Emacs calls the sentinel with
    ="open\n"= when a connection is established; for a blocking connect this is
    synchronous).
@@ -440,11 +440,11 @@ loudly, not silently misbehave.
 - User filter errors propagate out of the pipe filter. Emacs reports them the
   way it reports pipe-process filter errors. The queue is not lost; the next
   wakeup drains it. Do not hold the queue lock while calling Lisp.
-- =up-recv= holds the Rust queue lock only for the pop; Lisp runs after it is
+- =fd-fairy-up-recv= holds the Rust queue lock only for the pop; Lisp runs after it is
   released.
 - A filter that closes the process is allowed; the close path must not join
   the reader from inside a drain (or must use a short join). Simplest rule:
-  =up-close= sets state and shuts down, and the reader exit is observed on the
+  =fd-fairy-up-close= sets state and shuts down, and the reader exit is observed on the
   next drain; the destructor joins.
 - =SIGPIPE= is suppressed with =MSG_NOSIGNAL=.
 - Received fds use =MSG_CMSG_CLOEXEC= so they are not inherited by subprocesses.
@@ -453,18 +453,18 @@ loudly, not silently misbehave.
 
 The reader thread must not grow the queue without bound if Elisp is slow. v1:
 cap the queue (e.g. 4 MiB); when full, the reader blocks on a condition
-variable until =up-recv= drains below the cap. Because a wakeup byte is already
+variable until =fd-fairy-up-recv= drains below the cap. Because a wakeup byte is already
 pending, this cannot deadlock. Log/flag an overflow rather than dropping data.
 A custom message rate is far below this for Wayland in practice.
 
 ** 7.4 fd ownership rules (write these down in the manual)
 
-- =up-send= never closes the fds it is given.
-- =up-recv= transfers ownership to the fd handle; GC closes it, or call
+- =fd-fairy-up-send= never closes the fds it is given.
+- =fd-fairy-up-recv= transfers ownership to the fd handle; GC closes it, or call
   =fd-fairy-process-close-fd= explicitly.
 - If the filter drops an fd handle, it is closed at the next GC; do not rely
   on that for protocol correctness.
-- =up-open-file= returns a handle; the caller closes it after the send or
+- =fd-fairy-up-open-file= returns a handle; the caller closes it after the send or
   relies on GC.
 
 * 8. Wayland integration plan (Elisp)
@@ -543,7 +543,7 @@ put the socket server and generated files under =$TMPDIR=.
 
 ** M1 — Synchronous transport and fd sending (≈ 1–2 days)
 
-- =up-connect=, =up-send=, =up-close=, =up-open-file=, fd handles.
+- =fd-fairy-up-connect=, =fd-fairy-up-send=, =fd-fairy-up-close=, =fd-fairy-up-open-file=, fd handles.
 - =fd-fairy-process-make= without async receive: connect, send, close.
 - Fixture server in Python (=socket.recvmsg= with =SCM_RIGHTS=).
 - Acceptance:
@@ -621,7 +621,7 @@ Files:
 
 | File | Purpose |
 |------+---------|
-| =src/lib.rs= | Module init; exports internal functions as =up-*= |
+| =src/lib.rs= | Module init; exports internal functions as =fd-fairy-up-* |
 | =src/transport.rs= | connect, =sendmsg=/=recvmsg= with =SCM_RIGHTS=, reader thread, queue, fd handles |
 | =fd-fairy.el= | Public facade: constructor, filter/sentinel/buffer, accept, close, fd helpers |
 | =test/fixture_server.py= | Python =recvmsg= server that records bytes/fds (send tests) |
@@ -645,7 +645,7 @@ Async receive (M2) details:
   with =(PROC BYTES FDS)=.  Filter errors are reported with =message= and do
   not stop later output.  With no filter, bytes are inserted into =:buffer= and
   received fds are closed.
-- Remote EOF/error is reported through =up-status=; the facade calls the
+- Remote EOF/error is reported through =fd-fairy-up-status=; the facade calls the
   sentinel exactly once with ="connection broken by remote peer\n"=.  Local
   close calls it with ="deleted\n"=.
 - The pipe process is mapped to its facade in a weak-value hash table
@@ -711,7 +711,7 @@ backpressure tuning, portability).
 5. *Emacs floor:* 28.2+ (matches ewx and =open_channel=).
 6. *Naming:* crate =emacs-fd-fairy= (library =fd_fairy=), Lisp feature
    =fd-fairy=.  The public API keeps the descriptive =fd-fairy-process-*=
-   names for continuity.  Internal module functions are exported as =up-*=
+   names for continuity.  Internal module functions are exported as =fd-fairy-up-*
    via the module macro's =defun_prefix= and =separator= options.
 
 * 13. Immediate next steps

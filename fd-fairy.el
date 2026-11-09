@@ -58,19 +58,19 @@
 
 (require 'cl-lib)
 
-(declare-function up-connect "fd-fairy" (path))
-(declare-function up-start "fd-fairy" (conn pipe-process))
-(declare-function up-send "fd-fairy" (conn data fds))
-(declare-function up-recv "fd-fairy" (conn))
-(declare-function up-clear-wakeup "fd-fairy" (conn))
-(declare-function up-status "fd-fairy" (conn))
-(declare-function up-close "fd-fairy" (conn))
-(declare-function up-live-p "fd-fairy" (conn))
-(declare-function up-open-file "fd-fairy" (path))
-(declare-function up-write-fd "fd-fairy" (handle data offset))
-(declare-function up-fd-number "fd-fairy" (handle))
-(declare-function up-close-fd "fd-fairy" (handle))
-(declare-function up-fd-p "fd-fairy" (value))
+(declare-function fd-fairy-up-connect "fd-fairy" (path))
+(declare-function fd-fairy-up-start "fd-fairy" (conn pipe-process))
+(declare-function fd-fairy-up-send "fd-fairy" (conn data fds))
+(declare-function fd-fairy-up-recv "fd-fairy" (conn))
+(declare-function fd-fairy-up-clear-wakeup "fd-fairy" (conn))
+(declare-function fd-fairy-up-status "fd-fairy" (conn))
+(declare-function fd-fairy-up-close "fd-fairy" (conn))
+(declare-function fd-fairy-up-live-p "fd-fairy" (conn))
+(declare-function fd-fairy-up-open-file "fd-fairy" (path))
+(declare-function fd-fairy-up-write-fd "fd-fairy" (handle data offset))
+(declare-function fd-fairy-up-fd-number "fd-fairy" (handle))
+(declare-function fd-fairy-up-close-fd "fd-fairy" (handle))
+(declare-function fd-fairy-up-fd-p "fd-fairy" (value))
 
 (defgroup fd-fairy nil
   "AF_UNIX processes with file-descriptor passing."
@@ -165,7 +165,7 @@ compatibility with builds made with a conventional CARGO_TARGET_DIR."
 
 (defun fd-fairy-process--load-module ()
   "Load the fd-fairy dynamic module if it is not loaded yet."
-  (unless (fboundp 'up-connect)
+  (unless (fboundp 'fd-fairy-up-connect)
     (let ((file (cl-find-if #'file-exists-p
                             (fd-fairy-process--module-candidates))))
       (unless file
@@ -174,7 +174,7 @@ compatibility with builds made with a conventional CARGO_TARGET_DIR."
 
 (defun fd-fairy-process--ensure-module ()
   "Load the dynamic module on first use."
-  (unless (fboundp 'up-connect)
+  (unless (fboundp 'fd-fairy-up-connect)
     (fd-fairy-process--load-module)))
 
 (defun fd-fairy-build-module ()
@@ -310,7 +310,7 @@ data is delivered asynchronously via the filter or buffer."
       (signal 'wrong-type-argument (list 'bufferp buffer)))
 
     (let* ((name (or name (file-name-nondirectory socket-path)))
-           (handle (up-connect (expand-file-name socket-path)))
+           (handle (fd-fairy-up-connect (expand-file-name socket-path)))
            (proc (fd-fairy-process--make
                   :handle handle
                   :name name
@@ -327,7 +327,7 @@ data is delivered asynchronously via the filter or buffer."
                        :filter #'fd-fairy-process--pipe-filter)))
             (setf (fd-fairy-process-pipe proc) pipe)
             (puthash pipe proc fd-fairy-process--by-pipe)
-            (up-start handle pipe)
+            (fd-fairy-up-start handle pipe)
             (when sentinel
               (funcall sentinel proc "open\n")))
         (error
@@ -349,13 +349,13 @@ If the facade has been garbage-collected, delete the orphaned pipe."
   (and (fd-fairy-process-p proc)
        (eq (fd-fairy-process-status proc) 'open)
        (let ((handle (fd-fairy-process-handle proc)))
-         (and handle (up-live-p handle)))))
+         (and handle (fd-fairy-up-live-p handle)))))
 
 (defun fd-fairy-process--fd-number (fd)
   "Return the integer descriptor for FD, which may be a handle or an integer."
   (cond
    ((integerp fd) fd)
-   ((up-fd-p fd) (up-fd-number fd))
+   ((fd-fairy-up-fd-p fd) (fd-fairy-up-fd-number fd))
    (t (signal 'wrong-type-argument
               (list 'integer-or-fd-handle-p fd)))))
 
@@ -392,7 +392,7 @@ If the facade has been garbage-collected, delete the orphaned pipe."
     ;; final wakeup byte during teardown; deleting the pipe first would turn
     ;; that write into SIGPIPE.
     (when handle
-      (ignore-errors (up-close handle)))
+      (ignore-errors (fd-fairy-up-close handle)))
     (when pipe
       (remhash pipe fd-fairy-process--by-pipe)
       (when (process-live-p pipe)
@@ -422,7 +422,7 @@ If the facade has been garbage-collected, delete the orphaned pipe."
             (cl-labels
                 ((drain-events ()
                    (let ((did nil))
-                     (cl-loop for event = (up-recv handle)
+                     (cl-loop for event = (fd-fairy-up-recv handle)
                               while event
                               do (setq did t)
                               do (pcase event
@@ -434,10 +434,10 @@ If the facade has been garbage-collected, delete the orphaned pipe."
               ;; Clear the coalesced wakeup latch.  If events raced in between
               ;; the empty pop and the clear, drain them without waiting for a
               ;; second wakeup.
-              (while (up-clear-wakeup handle)
+              (while (fd-fairy-up-clear-wakeup handle)
                 (setq received (or (drain-events) received)))
               ;; EOF and errors are reported by status, not by a queued event.
-              (let ((status (up-status handle)))
+              (let ((status (fd-fairy-up-status handle)))
                 (unless (eq status 'open)
                   (fd-fairy-process--finish proc status)))))
           received)
@@ -471,7 +471,7 @@ function instead."
     (error "Process %s is not running" (fd-fairy-process-name proc)))
   (unless (stringp data)
     (signal 'wrong-type-argument (list 'stringp data)))
-  (up-send (fd-fairy-process-handle proc)
+  (fd-fairy-up-send (fd-fairy-process-handle proc)
            data
            (mapcar #'fd-fairy-process--fd-number fds))
   nil)
@@ -492,7 +492,7 @@ Calls PROC's sentinel with \"deleted\\n\" if it was open."
   "Open PATH read-write and return an owned fd handle.
 The descriptor is closed by `fd-fairy-process-close-fd' or on GC."
   (fd-fairy-process--ensure-module)
-  (up-open-file (expand-file-name path)))
+  (fd-fairy-up-open-file (expand-file-name path)))
 
 (defun fd-fairy-process-write-fd (fd data &optional offset)
   "Write DATA to FD at OFFSET using pwrite.  Return the number of bytes.
@@ -505,24 +505,24 @@ DATA must be a unibyte string; OFFSET defaults to zero."
   (let ((offset (or offset 0)))
     (unless (and (integerp offset) (>= offset 0))
       (error "Invalid file offset %S" offset))
-    (up-write-fd fd data offset)))
+    (fd-fairy-up-write-fd fd data offset)))
 
 (defun fd-fairy-process-fd-number (fd)
   "Return the integer descriptor number of FD.
 Signals an error if the handle has already been closed."
   (fd-fairy-process--ensure-module)
-  (up-fd-number fd))
+  (fd-fairy-up-fd-number fd))
 
 (defun fd-fairy-process-close-fd (fd)
   "Close the fd handle FD.  Idempotent."
   (fd-fairy-process--ensure-module)
-  (up-close-fd fd)
+  (fd-fairy-up-close-fd fd)
   nil)
 
 (defun fd-fairy-process-fd-p (object)
   "Return non-nil if OBJECT is a user-ptr that can be used as an fd handle."
   (fd-fairy-process--ensure-module)
-  (up-fd-p object))
+  (fd-fairy-up-fd-p object))
 
 (defun fd-fairy-process-get (proc prop)
   "Return PROC's property PROP, like `process-get'."

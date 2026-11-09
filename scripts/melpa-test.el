@@ -82,7 +82,7 @@
     ;; be sufficient.
     (setq fd-fairy-module-file nil)
     (fd-fairy-process--ensure-module))
-  (unless (fboundp 'up-connect)
+  (unless (fboundp 'fd-fairy-up-connect)
     (error "The locally built fd-fairy module did not load"))
   (princ "MELPA TEST OK: package install, native compile, and module build verified\n"))
 
