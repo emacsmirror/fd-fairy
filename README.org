@@ -122,6 +122,23 @@ user's Emacs module ABI, operating system, libc, and CPU architecture.  The
 package never invokes Cargo at load time. Users run =fd-fairy-build-module=
 once, or install a distribution package such as the Guix package.
 
+* MELPA recipe container test
+
+#+begin_src shell
+maak test-melpa
+#+end_src
+
+This snapshots the working tree into a temporary Git repository, writes a
+temporary =fd-fairy= MELPA recipe, and builds it in a Guix container with
+Emacs, Rust/Cargo, GCC, and package-build.  The test then installs the
+generated package tarball, native-compiles =fd-fairy.el=, and runs
+=fd-fairy-build-module= inside the container to verify the local Rust build.
+
+It requires a Guix installation with container/network support, a writable
+Guix profile area, and a MELPA checkout.  By default the checkout is
+=../melpa=; override it with =MELPA_DIR=.  The test does not use a
+prebuilt module.
+
 * Usage
 
 #+begin_src emacs-lisp

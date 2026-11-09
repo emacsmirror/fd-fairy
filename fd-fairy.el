@@ -122,9 +122,20 @@ variable."
            "fd_fairy.dll"))))
 
 (defun fd-fairy--built-module-paths ()
-  "Return release/debug module paths under `fd-fairy-build-directory'."
+  "Return module paths under `fd-fairy-build-directory'.
+Cargo uses fd-fairy-build-directory as CARGO_TARGET_DIR, so release and
+debug artifacts live directly below it.  The target/ variants are kept for
+compatibility with builds made with a conventional CARGO_TARGET_DIR."
   (let ((names (fd-fairy--module-names)))
     (append
+     (mapcar (lambda (name)
+               (expand-file-name (concat "release/" name)
+                                 fd-fairy-build-directory))
+             names)
+     (mapcar (lambda (name)
+               (expand-file-name (concat "debug/" name)
+                                 fd-fairy-build-directory))
+             names)
      (mapcar (lambda (name)
                (expand-file-name (concat "target/release/" name)
                                  fd-fairy-build-directory))
@@ -178,7 +189,7 @@ command deliberately does not download prebuilt binaries."
          (target (or (cl-find-if #'file-exists-p
                                  (fd-fairy--built-module-paths))
                      (expand-file-name
-                      (concat "target/release/"
+                      (concat "release/"
                               (if (eq system-type 'windows-nt)
                                   "fd_fairy.dll"
                                 "libfd_fairy.so"))

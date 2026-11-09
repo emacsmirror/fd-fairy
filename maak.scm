@@ -2,8 +2,8 @@
   #:declarative? #t
   #:use-module (ice-9 format)
   #:use-module (maak maak)
-  #:export (default all build test test-module test-ewc demo load guix clean
-             checkdoc package-lint))
+  #:export (default all build test test-module test-ewc test-melpa demo load
+             guix clean checkdoc package-lint))
 
 ;;; fd-fairy build tasks
 
@@ -40,6 +40,11 @@
     (build))
   (test-module)
   (test-ewc))
+
+(define (test-melpa)
+  "Build and install the package through a temporary MELPA recipe in a Guix container."
+  ($ (list (format #f "MELPA_DIR=~a bash scripts/melpa-test.sh"
+                   (or (getenv "MELPA_DIR") "../melpa")))))
 
 (define (demo)
   "Build the module and run the live ewx shm demo."
