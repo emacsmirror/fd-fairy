@@ -37,14 +37,13 @@ writer thread, backpressure tuning, and portability work.  See =DESIGN.org=.
 The project and Emacs feature are =fd-fairy=.  The Rust crate is
 =emacs-fd-fairy= and its shared library is =libfd_fairy.so=.
 
-The public process API intentionally keeps the descriptive
-=unix-domain-process-*= names, because the object it creates is an AF_UNIX
-process.  For example:
+The public process API uses =fd-fairy-process-*= names, and the constructor is
+`fd-fairy-process-make`. For example:
 
 #+begin_src emacs-lisp
-(make-unix-domain-process ...)
-(unix-domain-process-send ...)
-(unix-domain-process-accept ...)
+(fd-fairy-process-make ...)
+(fd-fairy-process-send ...)
+(fd-fairy-process-accept ...)
 #+end_src
 
 * Requirements
@@ -128,20 +127,20 @@ once, or install a distribution package such as the Guix package.
 #+begin_src emacs-lisp
 (require 'fd-fairy)
 
-(let* ((proc (make-unix-domain-process
+(let* ((proc (fd-fairy-process-make
               :name "example"
               :service "/tmp/example.sock"
               :filter (lambda (proc bytes fds)
                         ;; BYTES is a unibyte string.
                         ;; FDS are fd handles received with it.
                         ...)))
-       (fd (unix-domain-process-open-file "/tmp/shared-memory")))
+       (fd (fd-fairy-process-open-file "/tmp/shared-memory")))
   (unwind-protect
       (progn
-        (unix-domain-process-send proc payload (list fd))
-        (unix-domain-process-accept proc 0.1))
-    (unix-domain-process-close-fd fd)
-    (unix-domain-process-close proc)))
+        (fd-fairy-process-send proc payload (list fd))
+        (fd-fairy-process-accept proc 0.1))
+    (fd-fairy-process-close-fd fd)
+    (fd-fairy-process-close proc)))
 #+end_src
 
 =payload= must be a unibyte string.  The filter receives
@@ -153,7 +152,7 @@ once, or install a distribution package such as the Guix package.
 Constructor:
 
 #+begin_src emacs-lisp
-(make-unix-domain-process
+(fd-fairy-process-make
  :name NAME
  :service SOCKET-PATH  ; or :socket-path
  :buffer BUFFER
@@ -167,20 +166,20 @@ Constructor:
 
 Process operations:
 
-- =(unix-domain-process-send PROC DATA &optional FDS)=
-- =(unix-domain-process-accept PROC &optional TIMEOUT)=
-- =(unix-domain-process-close PROC)=
-- =(unix-domain-process-live-p PROC)=
-- =(unix-domain-process-status PROC)=
-- =(unix-domain-process-get PROC PROP)= / =(unix-domain-process-put PROC PROP VALUE)=
+- =(fd-fairy-process-send PROC DATA &optional FDS)=
+- =(fd-fairy-process-accept PROC &optional TIMEOUT)=
+- =(fd-fairy-process-close PROC)=
+- =(fd-fairy-process-live-p PROC)=
+- =(fd-fairy-process-status PROC)=
+- =(fd-fairy-process-get PROC PROP)= / =(fd-fairy-process-put PROC PROP VALUE)=
 
 File descriptors:
 
-- =(unix-domain-process-open-file PATH)=
-- =(unix-domain-process-write-fd FD DATA &optional OFFSET)=
-- =(unix-domain-process-close-fd FD)=
-- =(unix-domain-process-fd-number FD)=
-- =(unix-domain-process-fd-p OBJECT)=
+- =(fd-fairy-process-open-file PATH)=
+- =(fd-fairy-process-write-fd FD DATA &optional OFFSET)=
+- =(fd-fairy-process-close-fd FD)=
+- =(fd-fairy-process-fd-number FD)=
+- =(fd-fairy-process-fd-p OBJECT)=
 
 * Architecture
 
@@ -217,7 +216,7 @@ through its public Lisp API.
 - AF_UNIX, =SOCK_STREAM=, and local family only.
 - Binary coding only, text coding is not implemented.
 - No =:nowait= and no server/accept support yet.
-- The Elisp facade's API names retain =unix-domain-process-*= for continuity.
+- The Elisp facade uses =fd-fairy-process-*= names.
 - Received descriptors are owned by the caller, close them explicitly when
   possible. They are also closed by GC if dropped.
 

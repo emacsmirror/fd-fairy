@@ -122,13 +122,13 @@
                     (setq configure-serial (alist-get 'serial args))))
 
             (ewc-demo--write-pixels shm-path width height)
-            (let ((fd (unix-domain-process-open-file shm-path)))
+            (let ((fd (fd-fairy-process-open-file shm-path)))
               (unwind-protect
                   (ewc-request shm 'create-pool
                                (list (cons 'id (ewc-object-id pool))
                                      (cons 'fd fd)
                                      (cons 'size size)))
-                (unix-domain-process-close-fd fd)))
+                (fd-fairy-process-close-fd fd)))
             (princ (format "create-pool: pool=%s size=%s\n"
                            (ewc-object-id pool) size))
 

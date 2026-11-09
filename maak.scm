@@ -2,7 +2,8 @@
   #:declarative? #t
   #:use-module (ice-9 format)
   #:use-module (maak maak)
-  #:export (default all build test test-module test-ewc demo load guix clean))
+  #:export (default all build test test-module test-ewc demo load guix clean
+             checkdoc package-lint))
 
 ;;; fd-fairy build tasks
 
@@ -51,6 +52,16 @@
   (build)
   ($ (list (format #f "FD_FAIRY_MODULE=~a ~a -Q -L . -l fd-fairy.el"
                    (module-path) emacs))))
+
+(define (checkdoc)
+  "Run checkdoc over the package Elisp."
+  ($ (list (format #f "~a -Q --batch -L . -l scripts/checkdoc.el fd-fairy.el"
+                   emacs))))
+
+(define (package-lint)
+  "Run package-lint over the package."
+  ($ (list (format #f "~a -Q --batch -L . -l scripts/package-lint.el fd-fairy.el"
+                   emacs))))
 
 (define (guix)
   "Build the guix package (this builds pinned channels and pulls from upstream)."

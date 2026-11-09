@@ -67,7 +67,7 @@ Process output (and therefore pipe filters) while waiting."
 (defun udp-test--wait-closed (proc seconds)
   "Wait until PROC's facade status is closed, up to SECONDS."
   (udp-test--wait-for
-   (lambda () (eq (unix-domain-process-status proc) 'closed))
+   (lambda () (eq (fd-fairy-process-status proc) 'closed))
    seconds))
 
 (defmacro udp-test--with-server (socket-path result-path &rest body)
@@ -105,18 +105,18 @@ Process output (and therefore pipe filters) while waiting."
         (progn
           (udp-test--write-binary shm-path "shared-memory-content")
           (udp-test--with-server socket-path result-path
-            (let ((proc (make-unix-domain-process
+            (let ((proc (fd-fairy-process-make
                          :name "test"
                          :service socket-path)))
               (unwind-protect
-                  (let ((fd (unix-domain-process-open-file shm-path)))
+                  (let ((fd (fd-fairy-process-open-file shm-path)))
                     (unwind-protect
                         (progn
-                          (unix-domain-process-send proc payload (list fd))
-                          (unix-domain-process-send
+                          (fd-fairy-process-send proc payload (list fd))
+                          (fd-fairy-process-send
                            proc (unibyte-string ?t ?a ?i ?l)))
-                      (unix-domain-process-close-fd fd)))
-                (unix-domain-process-close proc))
+                      (fd-fairy-process-close-fd fd)))
+                (fd-fairy-process-close proc))
               (should (udp-test--wait-for
                        (lambda () (file-exists-p result-path)) 5))
               (let ((data (udp-test--result result-path)))
@@ -133,10 +133,10 @@ Process output (and therefore pipe filters) while waiting."
          (result-path (expand-file-name "result.json" dir)))
     (unwind-protect
         (udp-test--with-server socket-path result-path
-          (let ((proc (make-unix-domain-process :service socket-path)))
-            (unix-domain-process-close proc)
-            (should-not (unix-domain-process-live-p proc))
-            (should-error (unix-domain-process-send proc "x") :type 'error)))
+          (let ((proc (fd-fairy-process-make :service socket-path)))
+            (fd-fairy-process-close proc)
+            (should-not (fd-fairy-process-live-p proc))
+            (should-error (fd-fairy-process-send proc "x") :type 'error)))
       (delete-directory dir t))))
 
 (ert-deftest udp-fd-handle-lifecycle ()
@@ -146,22 +146,22 @@ Process output (and therefore pipe filters) while waiting."
     (unwind-protect
         (progn
           (udp-test--write-binary path "x")
-          (let ((fd (unix-domain-process-open-file path)))
-            (should (integerp (unix-domain-process-fd-number fd)))
-            (unix-domain-process-close-fd fd)
-            (should-error (unix-domain-process-fd-number fd) :type 'error)
+          (let ((fd (fd-fairy-process-open-file path)))
+            (should (integerp (fd-fairy-process-fd-number fd)))
+            (fd-fairy-process-close-fd fd)
+            (should-error (fd-fairy-process-fd-number fd) :type 'error)
             ;; Closing twice is explicitly allowed.
-            (unix-domain-process-close-fd fd)))
+            (fd-fairy-process-close-fd fd)))
       (delete-directory dir t))))
 
 (ert-deftest udp-constructor-validation ()
   "Bad keywords and unsupported options fail before connecting."
-  (should-error (make-unix-domain-process) :type 'error)
-  (should-error (make-unix-domain-process :service "/tmp/nope" :coding 'utf-8)
+  (should-error (fd-fairy-process-make) :type 'error)
+  (should-error (fd-fairy-process-make :service "/tmp/nope" :coding 'utf-8)
                 :type 'error)
-  (should-error (make-unix-domain-process :service "/tmp/nope" :family 'inet)
+  (should-error (fd-fairy-process-make :service "/tmp/nope" :family 'inet)
                 :type 'error)
-  (should-error (make-unix-domain-process :service "/tmp/nope" :bogus t)
+  (should-error (fd-fairy-process-make :service "/tmp/nope" :bogus t)
                 :type 'error))
 
 (ert-deftest udp-many-fds ()
@@ -175,17 +175,17 @@ Process output (and therefore pipe filters) while waiting."
         (progn
           (udp-test--write-binary path "payload")
           (udp-test--with-server socket-path result-path
-            (let ((proc (make-unix-domain-process :service socket-path)))
+            (let ((proc (fd-fairy-process-make :service socket-path)))
               (unwind-protect
                   (let ((before (length (directory-files "/proc/self/fd"))))
                     (dotimes (_ iterations)
-                      (let ((fd (unix-domain-process-open-file path)))
-                        (unix-domain-process-send proc "m" (list fd))
-                        (unix-domain-process-close-fd fd)))
+                      (let ((fd (fd-fairy-process-open-file path)))
+                        (fd-fairy-process-send proc "m" (list fd))
+                        (fd-fairy-process-close-fd fd)))
                     (garbage-collect)
                     (should (<= (length (directory-files "/proc/self/fd"))
                                 (+ before 3))))
-                (unix-domain-process-close proc))
+                (fd-fairy-process-close proc))
               (should (udp-test--wait-for
                        (lambda () (file-exists-p result-path)) 5))
               (let ((data (udp-test--result result-path)))
@@ -204,7 +204,7 @@ Process output (and therefore pipe filters) while waiting."
          (chunks nil))
     (unwind-protect
         (udp-test--with-sender socket-path (list "bytes" (number-to-string size))
-          (let ((proc (make-unix-domain-process
+          (let ((proc (fd-fairy-process-make
                        :service socket-path
                        :filter (lambda (_proc bytes _fds)
                                  (push bytes chunks)))))
@@ -217,7 +217,7 @@ Process output (and therefore pipe filters) while waiting."
                     (should (= (aref received 0) 0))
                     (should (= (aref received 1000) (% 1000 251)))
                     (should (= (aref received (1- size)) (% (1- size) 251)))))
-              (unix-domain-process-close proc))))
+              (fd-fairy-process-close proc))))
       (delete-directory dir t))))
 
 (ert-deftest udp-async-receive-fd ()
@@ -230,7 +230,7 @@ Process output (and therefore pipe filters) while waiting."
         (progn
           (udp-test--write-binary data-path "fd-content")
           (udp-test--with-sender socket-path (list "fd" data-path)
-            (let ((proc (make-unix-domain-process
+            (let ((proc (fd-fairy-process-make
                          :service socket-path
                          :filter (lambda (_proc bytes fds)
                                    (setq got (list bytes fds))))))
@@ -245,11 +245,11 @@ Process output (and therefore pipe filters) while waiting."
                               (set-buffer-multibyte nil)
                               (insert-file-contents-literally
                                (format "/proc/self/fd/%d"
-                                       (unix-domain-process-fd-number fd)))
+                                       (fd-fairy-process-fd-number fd)))
                               (buffer-string))))
                       (should (equal content "fd-content"))
-                      (unix-domain-process-close-fd fd)))
-                (unix-domain-process-close proc))))
+                      (fd-fairy-process-close-fd fd)))
+                (fd-fairy-process-close proc))))
       (delete-directory dir t)))))
 
 (ert-deftest udp-async-sentinel-remote-close ()
@@ -259,7 +259,7 @@ Process output (and therefore pipe filters) while waiting."
          (events nil))
     (unwind-protect
         (udp-test--with-sender socket-path (list "text" "bye" "0.05")
-          (let ((proc (make-unix-domain-process
+          (let ((proc (fd-fairy-process-make
                        :service socket-path
                        :sentinel (lambda (_proc event) (push event events)))))
             (unwind-protect
@@ -268,8 +268,8 @@ Process output (and therefore pipe filters) while waiting."
                   (should (equal (nreverse events)
                                  '("open\n"
                                    "connection broken by remote peer\n")))
-                  (should-not (unix-domain-process-live-p proc)))
-              (unix-domain-process-close proc))))
+                  (should-not (fd-fairy-process-live-p proc)))
+              (fd-fairy-process-close proc))))
       (delete-directory dir t))))
 
 (ert-deftest udp-async-close-from-filter ()
@@ -282,20 +282,20 @@ Process output (and therefore pipe filters) while waiting."
     (unwind-protect
         (udp-test--with-sender socket-path
           (list "chunks" "one" "0.2" "two" "0")
-          (setq proc (make-unix-domain-process
+          (setq proc (fd-fairy-process-make
                       :service socket-path
                       :sentinel (lambda (_proc event) (push event events))
                       :filter (lambda (p _bytes _fds)
                                 (unless closed
                                   (setq closed t)
-                                  (unix-domain-process-close p)))))
+                                  (fd-fairy-process-close p)))))
           (should (udp-test--wait-for (lambda () closed) 10))
           ;; Let the sender try its second write against the closed socket.
           (accept-process-output nil 0.3)
           (should (equal (nreverse events) '("open\n" "deleted\n")))
-          (should-not (unix-domain-process-live-p proc)))
-      (when (unix-domain-process-p proc)
-        (unix-domain-process-close proc))
+          (should-not (fd-fairy-process-live-p proc)))
+      (when (fd-fairy-process-p proc)
+        (fd-fairy-process-close proc))
       (delete-directory dir t))))
 
 (ert-deftest udp-async-filter-error ()
@@ -307,7 +307,7 @@ Process output (and therefore pipe filters) while waiting."
     (unwind-protect
         (udp-test--with-sender socket-path
           (list "chunks" "first" "0.2" "second" "0")
-          (let ((proc (make-unix-domain-process
+          (let ((proc (fd-fairy-process-make
                        :service socket-path
                        :sentinel (lambda (_proc event) (push event events))
                        :filter (lambda (_proc _bytes _fds)
@@ -321,21 +321,21 @@ Process output (and therefore pipe filters) while waiting."
                   (should (equal (nreverse events)
                                  '("open\n"
                                    "connection broken by remote peer\n"))))
-              (unix-domain-process-close proc))))
+              (fd-fairy-process-close proc))))
       (delete-directory dir t))))
 
 (ert-deftest udp-async-accept-timeout ()
-  "`unix-domain-process-accept' honors its timeout while idle."
+  "`fd-fairy-process-accept' honors its timeout while idle."
   (let* ((dir (make-temp-file "udp-test-" t))
          (socket-path (expand-file-name "sock" dir)))
     (unwind-protect
         (udp-test--with-sender socket-path (list "idle" "3")
-          (let ((proc (make-unix-domain-process :service socket-path)))
+          (let ((proc (fd-fairy-process-make :service socket-path)))
             (unwind-protect
                 (let ((start (float-time)))
-                  (should-not (unix-domain-process-accept proc 0.1))
+                  (should-not (fd-fairy-process-accept proc 0.1))
                   (should (< (- (float-time) start) 1.0)))
-              (unix-domain-process-close proc))))
+              (fd-fairy-process-close proc))))
       (delete-directory dir t))))
 
 (ert-deftest udp-async-two-processes ()
@@ -356,11 +356,11 @@ Process output (and therefore pipe filters) while waiting."
                          (lambda () (and (file-exists-p a-socket)
                                          (file-exists-p b-socket)))
                          5))
-                (let ((a-proc (make-unix-domain-process
+                (let ((a-proc (fd-fairy-process-make
                                :service a-socket
                                :filter (lambda (_p bytes _fds)
                                          (setq a-data (concat a-data bytes)))))
-                      (b-proc (make-unix-domain-process
+                      (b-proc (fd-fairy-process-make
                                :service b-socket
                                :filter (lambda (_p bytes _fds)
                                          (setq b-data (concat b-data bytes))))))
@@ -370,8 +370,8 @@ Process output (and therefore pipe filters) while waiting."
                         (should (udp-test--wait-closed b-proc 10))
                         (should (equal a-data (make-string 20 ?A)))
                         (should (equal b-data (make-string 20 ?B))))
-                    (unix-domain-process-close a-proc)
-                    (unix-domain-process-close b-proc))))
+                    (fd-fairy-process-close a-proc)
+                    (fd-fairy-process-close b-proc))))
             (when (process-live-p a-server) (delete-process a-server))
             (when (process-live-p b-server) (delete-process b-server))))
       (delete-directory dir t))))
@@ -386,7 +386,7 @@ Process output (and therefore pipe filters) while waiting."
           (with-current-buffer buffer
             (set-buffer-multibyte nil))
           (udp-test--with-sender socket-path (list "text" "buffered" "0.05")
-            (let ((proc (make-unix-domain-process
+            (let ((proc (fd-fairy-process-make
                          :service socket-path
                          :buffer buffer)))
               (unwind-protect
@@ -394,7 +394,7 @@ Process output (and therefore pipe filters) while waiting."
                     (should (udp-test--wait-closed proc 10))
                     (should (equal (with-current-buffer buffer (buffer-string))
                                    "buffered")))
-                (unix-domain-process-close proc)))))
+                (fd-fairy-process-close proc)))))
       (kill-buffer buffer)
       (delete-directory dir t))))
 
@@ -405,8 +405,8 @@ Process output (and therefore pipe filters) while waiting."
     (unwind-protect
         (udp-test--with-sender socket-path (list "idle" "3")
           (let ((before (length (directory-files "/proc/self/fd"))))
-            (let ((proc (make-unix-domain-process :service socket-path)))
-              (unix-domain-process-put proc 'gc-test t)
+            (let ((proc (fd-fairy-process-make :service socket-path)))
+              (fd-fairy-process-put proc 'gc-test t)
               (setq proc nil))
             (garbage-collect)
             (accept-process-output nil 0.1)
@@ -420,12 +420,12 @@ Process output (and therefore pipe filters) while waiting."
 (ert-deftest udp-write-fd-pwrite ()
   "pwrite writes binary data at an offset without truncating the file."
   (let* ((file (make-temp-file "udp-write-" nil ".data"))
-         (fd (unix-domain-process-open-file file)))
+         (fd (fd-fairy-process-open-file file)))
     (unwind-protect
         (progn
           (let ((coding-system-for-write 'binary))
             (write-region (make-string 8 0) nil file nil 'silent))
-          (should (= (unix-domain-process-write-fd
+          (should (= (fd-fairy-process-write-fd
                       fd (unibyte-string 1 2 3 4) 2)
                      4))
           (with-temp-buffer
@@ -434,7 +434,7 @@ Process output (and therefore pipe filters) while waiting."
             (should (equal (substring (buffer-string) 0 2) (make-string 2 0)))
             (should (equal (substring (buffer-string) 2 6)
                            (unibyte-string 1 2 3 4)))))
-      (unix-domain-process-close-fd fd)
+      (fd-fairy-process-close-fd fd)
       (delete-file file))))
 
 (provide 'fd-fairy-test)

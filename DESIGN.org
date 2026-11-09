@@ -81,7 +81,7 @@ call. There is no Lisp-level =add-read-fd= either (checked: =(fboundp
 headers, or calling non-exported C functions, is version-locked ABI hacking
 and not a foundation for this project.
 
-*Consequence:* =make-unix-domain-process= returns a module-owned handle plus a
+*Consequence:* =fd-fairy-process-make= returns a module-owned handle plus a
 Lisp facade object. It will not be a member of Emacs's process list, and
 built-in functions like =process-send-string=, =delete-process=, and
 =accept-process-output= will not work on it directly. The facade must provide
@@ -176,7 +176,7 @@ Two caveats:
   trips Rust's slice precondition check (or is UB in release builds).
 
 Consequences for this project: keep keyword parsing in the Elisp facade (§4.3).
-If we ever want =(make-unix-domain-process :key ...)= implemented directly in
+If we ever want =(fd-fairy-process-make :key ...)= implemented directly in
 Rust, the manual registration above is the way, but it buys little over the
 facade and adds an unsafe entry point.  A small reusable helper would be
 reasonable if several variadic functions appear.
@@ -213,7 +213,7 @@ to know Wayland message boundaries.
   pipe process filter  <---------- wakeup byte ------ reader thread
           |                                          recvmsg(SCM_RIGHTS)
           v                                                |
-  unix-domain-process--drain                               v
+  fd-fairy-process--drain                                  v
           |                                        Mutex<VecDeque<Event>>
           +--> up-recv  <-------------------------------+
           |
@@ -221,7 +221,7 @@ to know Wayland message boundaries.
           +--> insert into :buffer
           +--> :sentinel on close/error
 
-  unix-domain-process-send --> up-send --> sendmsg(SCM_RIGHTS), serialized
+  fd-fairy-process-send --> up-send --> sendmsg(SCM_RIGHTS), serialized
 #+end_example
 
 Reasons for this split:
@@ -291,8 +291,8 @@ Send path:
 ** 4.3 Elisp facade: a cl-defstruct that behaves like a process
 
 #+begin_src emacs-lisp
-(cl-defstruct (unix-domain-process (:constructor unix-domain-process--make)
-                                   (:copier nil))
+(cl-defstruct (fd-fairy-process (:constructor fd-fairy-process--make)
+                                (:copier nil))
   handle        ; Rust user-ptr
   name
   buffer
@@ -306,7 +306,7 @@ Send path:
 #+end_src
 
 A cl-defstruct (rather than a bare user-ptr) gives readable printing,
-=unix-domain-process-p=, and room for Lisp-only slots. The Rust handle in the
+=fd-fairy-process-p=, and room for Lisp-only slots. The Rust handle in the
 =handle= slot owns the socket; when the facade is GC'd, the handle's Rust
 finalizer runs and shuts the socket down.
 
@@ -315,7 +315,7 @@ finalizer runs and shuts the socket down.
 ** 5.1 Constructor
 
 #+begin_src emacs-lisp
-(make-unix-domain-process
+(fd-fairy-process-make
   :name "wayland-client"        ; optional, defaults to socket path
   :service "/run/user/1000/wayland-0" ; or :socket-path; :family must be 'local if given
   :buffer nil                   ; optional
@@ -342,18 +342,18 @@ Behavior:
 
 | Facade function                              | Emacs analogue              |
 |----------------------------------------------+-----------------------------|
-| =(unix-domain-process-send proc bytes &optional fds)= | =process-send-string= |
-| =(unix-domain-process-close proc)=           | =delete-process=            |
-| =(unix-domain-process-accept proc &optional timeout)= | =accept-process-output= |
-| =(unix-domain-process-live-p proc)=          | =process-live-p=            |
-| =(unix-domain-process-status proc)=          | =process-status=            |
-| =(unix-domain-process-name proc)=            | =process-name=              |
-| =(unix-domain-process-buffer proc)=          | =process-buffer=            |
-| =(unix-domain-process-filter proc)=          | =process-filter=            |
-| =(setf (unix-domain-process-filter p) f)=    | =set-process-filter=        |
-| =(unix-domain-process-plist-get/put ...)=    | =process-get/put=           |
+| =(fd-fairy-process-send proc bytes &optional fds)= | =process-send-string= |
+| =(fd-fairy-process-close proc)=           | =delete-process=            |
+| =(fd-fairy-process-accept proc &optional timeout)= | =accept-process-output= |
+| =(fd-fairy-process-live-p proc)=          | =process-live-p=            |
+| =(fd-fairy-process-status proc)=          | =process-status=            |
+| =(fd-fairy-process-name proc)=            | =process-name=              |
+| =(fd-fairy-process-buffer proc)=          | =process-buffer=            |
+| =(fd-fairy-process-filter proc)=          | =process-filter=            |
+| =(setf (fd-fairy-process-filter p) f)=    | =set-process-filter=        |
+| =(fd-fairy-process-plist-get/put ...)=    | =process-get/put=           |
 
-=unix-domain-process-send= takes a unibyte string. =fds= is a list of fd
+=fd-fairy-process-send= takes a unibyte string. =fds= is a list of fd
 handles (or raw integers, for tests and advanced use). All fds in one call are
 sent in one =sendmsg=, which is the natural unit for Wayland messages.
 
@@ -371,7 +371,7 @@ without teaching the transport about Wayland framing.
 
 If =FDS= is non-nil, the filter owns those handles and must either keep them
 (GC closes them eventually) or close them explicitly with
-=unix-domain-process-close-fd=. If the process has no filter and only a buffer,
+=fd-fairy-process-close-fd=. If the process has no filter and only a buffer,
 received fds are closed immediately and the bytes are inserted; use a filter
 whenever the protocol can carry fds.
 
@@ -398,14 +398,14 @@ in argument order, exactly as libwayland's =wl_connection= does.
 
 | Feature | Status |
 |---------+--------|
-| membership in =(process-list)= | no; not possible without core support |
-| =process-send-string=, =delete-process= | no; use the =unix-domain-process-*= functions |
-| =accept-process-output PROC= | use =unix-domain-process-accept=, which waits on the wakeup pipe |
-| =:coding= other than binary | rejected in v1; Wayland is binary |
+| membership in =(process-list)= | no, not possible without core support |
+| =process-send-string=, =delete-process= | no, use the =fd-fairy-process-*= functions |
+| =accept-process-output PROC= | use =fd-fairy-process-accept=, which waits on the wakeup pipe |
+| =:coding= other than binary | rejected in v1, Wayland is binary |
 | =:nowait= | not in v1; local connects are immediate |
 | =:server t= / =:family= other than =local= | not in v1 |
 | =:log=, =:stderr=, =:command= | not applicable |
-| coding conversion / EOL conversion | none; bytes are bytes |
+| coding conversion / EOL conversion | none, bytes are bytes |
 
 ** 6.3 Why not a real process object?
 
@@ -419,7 +419,7 @@ loudly, not silently misbehave.
 
 ** 7.1 Close paths
 
-1. =unix-domain-process-close=: idempotent. =shutdown(SHUT_RDWR)=, join the
+1. =fd-fairy-process-close=: idempotent. =shutdown(SHUT_RDWR)=, join the
    reader (it exits on EOF/EBADF immediately), close the wakeup fd, delete the
    pipe process, set status ='closed=, call the sentinel once (unless the
    user's close is the cause, in which case Emacs's convention is ="deleted\n"=).
@@ -434,7 +434,7 @@ loudly, not silently misbehave.
 ** 7.2 Reentrancy and errors
 
 - The drain loop sets a =draining= flag; a user filter that calls
-  =unix-domain-process-accept= or triggers another filter run returns
+  =fd-fairy-process-accept= or triggers another filter run returns
   immediately instead of recursing. Remaining events are dispatched by the
   outer loop or the next wakeup.
 - User filter errors propagate out of the pipe filter. Emacs reports them the
@@ -461,7 +461,7 @@ A custom message rate is far below this for Wayland in practice.
 
 - =up-send= never closes the fds it is given.
 - =up-recv= transfers ownership to the fd handle; GC closes it, or call
-  =unix-domain-process-close-fd= explicitly.
+  =fd-fairy-process-close-fd= explicitly.
 - If the filter drops an fd handle, it is closed at the next GC; do not rely
   on that for protocol correctness.
 - =up-open-file= returns a handle; the caller closes it after the send or
@@ -472,7 +472,7 @@ A custom message rate is far below this for Wayland in practice.
 ** 8.1 Transport swap
 
 Replace =ewc-connect='s =make-network-process= with
-=make-unix-domain-process=, moving =socket-path= to =:service=. The existing
+=fd-fairy-process-make=, moving =socket-path= to =:service=. The existing
 =:coding 'binary= and filter shape carry over, with the filter gaining a third
 argument.
 
@@ -500,17 +500,17 @@ boundaries.
 that the argument is an fd, then have the unpack step replace the placeholder
 with the next handle from the FIFO. The pack step must collect fd arguments
 out of band: change =ewc-pack= to return =(cons bytes fds)= and have
-=ewc-request= call =unix-domain-process-send= with both.
+=ewc-request= call =fd-fairy-process-send= with both.
 
 ** 8.4 shm path, two stages
 
 *Stage 1 (no new module API):* create a temp file, write the pixel bytes with
-=write-region=, open it with =unix-domain-process-open-file=, and pass that fd
+=write-region=, open it with =fd-fairy-process-open-file=, and pass that fd
 to =wl_shm.create_pool=. This works because =wl_shm= accepts a regular file,
 not only a memfd. Keep the path alive until the compositor has mmapped the
 pool, then unlink. This is enough to prove the whole chain end to end.
 
-*Stage 2 (performance/cleanliness):* add =unix-domain-process-make-shm= (=
+*Stage 2 (performance/cleanliness):* add =fd-fairy-process-make-shm= (=
 memfd_create=) and a way to fill it from Elisp. Options: a module function that
 copies a unibyte string into the memfd, or a persistent =mmap= handle with
 =shm-write= / =shm-fill=. Do this only after Stage 1 works; it is a separate
@@ -544,7 +544,7 @@ put the socket server and generated files under =$TMPDIR=.
 ** M1 — Synchronous transport and fd sending (≈ 1–2 days)
 
 - =up-connect=, =up-send=, =up-close=, =up-open-file=, fd handles.
-- =make-unix-domain-process= without async receive: connect, send, close.
+- =fd-fairy-process-make= without async receive: connect, send, close.
 - Fixture server in Python (=socket.recvmsg= with =SCM_RIGHTS=).
 - Acceptance:
   - server receives exactly the bytes sent, including a 1 MiB payload that
@@ -627,7 +627,7 @@ Files:
 | =test/fixture_server.py= | Python =recvmsg= server that records bytes/fds (send tests) |
 | =test/fixture_sender.py= | Python sender for async receive tests (bytes, fd, text, chunks, idle) |
 | =test/fd-fairy-test.el= | ERT tests for M0/M1/M2 |
-| =examples/ewx/ewc.el= | Vendored ewc copy wired to =unix-domain-process= (M3 PoC) |
+| =examples/ewx/ewc.el= | Vendored ewc copy wired to =fd-fairy-process= (M3 PoC) |
 | =examples/ewx/ewc-fd-test.el= | ERT tests for the ewc fd/stream changes |
 | =examples/ewx/fixture_create_pool_server.py= | Fixture Wayland server that records a =create-pool= fd |
 | =examples/ewx/ewc-shm-demo.el= | Live xdg-shell shm demo |
@@ -649,18 +649,18 @@ Async receive (M2) details:
   sentinel exactly once with ="connection broken by remote peer\n"=.  Local
   close calls it with ="deleted\n"=.
 - The pipe process is mapped to its facade in a weak-value hash table
-  (=unix-domain-process--by-pipe=).  Emacs keeps processes globally, so a
+  (=fd-fairy-process--by-pipe=).  Emacs keeps processes globally, so a
   strong filter closure would prevent the facade from ever being collected.
 - Teardown closes the socket before deleting the pipe.  The module writes one
   final wakeup byte during teardown; deleting the pipe first would turn that
   write into =SIGPIPE= and kill Emacs.  This ordering is deliberate.
-- =unix-domain-process-accept= waits on the wakeup pipe and is the
+- =fd-fairy-process-accept= waits on the wakeup pipe and is the
   =accept-process-output= analogue.
 
 M3 details (ewx proof of concept):
 
 - =examples/ewx/ewc.el= is a vendored copy of the ewx prototype.  It connects
-  with =make-unix-domain-process=, buffers partial Wayland messages, and
+  with =fd-fairy-process-make=, buffers partial Wayland messages, and
   sends/receives fds.
 - *Wayland fd arguments occupy zero bytes on the wire.*  A =wl_shm.create_pool=
   message is 16 bytes (object id + size), not 20; the fd is entirely
@@ -710,7 +710,7 @@ backpressure tuning, portability).
 4. *shm mechanism:* temp file + =write-region= first, memfd helper later.
 5. *Emacs floor:* 28.2+ (matches ewx and =open_channel=).
 6. *Naming:* crate =emacs-fd-fairy= (library =fd_fairy=), Lisp feature
-   =fd-fairy=.  The public API keeps the descriptive =unix-domain-process-*=
+   =fd-fairy=.  The public API keeps the descriptive =fd-fairy-process-*=
    names for continuity.  Internal module functions are exported as =up-*=
    via the module macro's =defun_prefix= and =separator= options.
 

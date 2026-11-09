@@ -11,7 +11,7 @@ we redesign the client API.
 
 * What changed relative to ewx
 
-- =ewc-connect= uses =make-unix-domain-process= instead of
+- =ewc-connect= uses =fd-fairy-process-make= instead of
   =make-network-process=, and honors its optional SOCKET argument (the
   original ignored it).
 - The filter receives =(PROC BYTES FDS)= and buffers partial messages until a
@@ -19,7 +19,7 @@ we redesign the client API.
 - Received descriptors are queued in arrival order by =ewc-filter= and
   substituted for fd arguments by =ewc-event=.
 - =create-pool= (and other fd requests) extract the descriptor out of band and
-  send it with =SCM_RIGHTS= via =unix-domain-process-send=.
+  send it with =SCM_RIGHTS= via =fd-fairy-process-send=.
 - *Wayland fd arguments occupy zero bytes on the wire.*  The message size for
   =wl_shm.create_pool= is 16 (object id + pool size), not 20.  This is the
   detail that made the first live demo fail with "invalid wl_shm_pool size";

@@ -390,7 +390,7 @@ BYTES."
 
 ;;; wl-display
 (defun ewc-filter (objects)
-  "Return a `unix-domain-process' filter for OBJECTS.
+  "Return a `fd-fairy-process' filter for OBJECTS.
 Messages are buffered until complete; fds are queued in arrival order."
   (lambda (_proc str fds)
     (with-current-buffer (get-buffer-create "*wayland*")
@@ -419,7 +419,7 @@ Returns a `ewc-objects' struct with wl-display as object 1."
     ;; by convention, wl-display is always the first object with id 1
     (ewc-add-interface 'wayland 'wl-display objects)
     (setq ewc--connection
-          (make-unix-domain-process
+          (fd-fairy-process-make
            :name "emacs-wayland-client"
            :service socket-path
            :filter (ewc-filter objects))
@@ -432,17 +432,17 @@ fd arguments are sent as SCM_RIGHTS ancillary data."
   (when ewc-debug
     (message "Sending request %s to %s" request (ewc-object-id object)))
   (pcase-let ((`(,bytes . ,fds) (ewc-pack object request arguments)))
-    (unix-domain-process-send ewc--connection bytes fds)))
+    (fd-fairy-process-send ewc--connection bytes fds)))
 
 (defun ewc-accept (&optional timeout)
   "Wait for and dispatch Wayland events for at most TIMEOUT seconds."
-  (unix-domain-process-accept ewc--connection timeout))
+  (fd-fairy-process-accept ewc--connection timeout))
 
 (defun ewc-disconnect ()
   "Close the Wayland connection, if any."
   (when (and (boundp 'ewc--connection)
-             (unix-domain-process-p ewc--connection))
-    (unix-domain-process-close ewc--connection)))
+             (fd-fairy-process-p ewc--connection))
+    (fd-fairy-process-close ewc--connection)))
 
 ;; TODO: Add cleanup fn
 

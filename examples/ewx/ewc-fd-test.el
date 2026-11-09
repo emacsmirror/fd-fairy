@@ -101,7 +101,7 @@
                                       :protocol 'wayland :interface 'wl-shm))
                  (pool (ewc-object-add :objects objects
                                        :protocol 'wayland :interface 'wl-shm-pool)))
-            (setq fd (unix-domain-process-open-file shm-path))
+            (setq fd (fd-fairy-process-open-file shm-path))
             (ewc-request shm 'create-pool
                          (list (cons 'id (ewc-object-id pool))
                                (cons 'fd fd)
@@ -116,7 +116,7 @@
             (should (equal (aref (alist-get 'fd_contents data) 0)
                            "shm-content"))))
       (when fd
-        (unix-domain-process-close-fd fd))
+        (fd-fairy-process-close-fd fd))
       (when objects
         (ewc-disconnect))
       (when server
@@ -129,7 +129,7 @@
          (keyboard (ewc-object-add :objects objects
                                    :protocol 'wayland :interface 'wl-keyboard))
          (file (make-temp-file "ewc-fd-"))
-         (fd (unix-domain-process-open-file file))
+         (fd (fd-fairy-process-open-file file))
          (got nil)
          (filter (ewc-filter objects)))
     (unwind-protect
@@ -154,7 +154,7 @@
             (should (= (alist-get 'format got) 1))
             (should (= (alist-get 'size got) 123))
             (should (eq (alist-get 'fd got) fd))))
-      (unix-domain-process-close-fd fd)
+      (fd-fairy-process-close-fd fd)
       (delete-file file))))
 
 (ert-deftest ewc-filter-parses-multiple-messages ()
