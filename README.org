@@ -23,11 +23,11 @@ Wayland socket, but the transport is protocol-agnostic.
 
 Early-stage but usable:
 
-- synchronous connect/send/close;
-- asynchronous receive through a reader thread and a wakeup pipe;
-- process facade with buffer, filter, sentinel, status, and plist;
-- fd handles and explicit/GC close;
-- JSON-free binary transport, including partial reads and fd ordering.
+- synchronous connect/send/close
+- asynchronous receive through a reader thread and a wakeup pipe
+- process facade with buffer, filter, sentinel, status, and plist
+- fd handles and explicit/GC close
+- JSON-free binary transport, including partial reads and fd ordering
 
 M4 hardening is still pending: =:nowait=, server/accept support, an optional
 writer thread, backpressure tuning, and portability work.  See =DESIGN.org=.
@@ -49,8 +49,8 @@ process.  For example:
 
 * Requirements
 
-- Emacs 28.2 or newer (built with module support);
-- a Rust toolchain with Cargo;
+- Emacs 28.2 or newer (built with module support)
+- a Rust toolchain with Cargo
 - =maak= for the repository tasks, or use =cargo= directly.
 
 * Build
@@ -66,6 +66,17 @@ target/debug/libfd_fairy.so
 #+end_example
 
 Use =cargo build --release= for the optimized library.
+
+For a package installation, build through Emacs instead:
+
+#+begin_src emacs-lisp
+M-x fd-fairy-build-module
+#+end_src
+
+This runs =cargo build --release= using the Rust source shipped with the
+package and writes the module under =fd-fairy-build-directory=, which defaults
+to =~/.cache/fd-fairy=.  The loader checks that directory automatically.  The
+command is explicit and never downloads a prebuilt binary.
 
 #+begin_src shell
 maak guix
@@ -83,7 +94,9 @@ Put this repository on =load-path= and load the facade:
 (require 'fd-fairy)
 #+end_src
 
-The facade searches next to =fd-fairy.el=, then in =target/debug= and
+The facade is lazy: =require= works without a native module, and the module is
+loaded on first use.  It searches =fd-fairy-module-file=, =FD_FAIRY_MODULE=,
+the local build cache, then next to =fd-fairy.el= in =target/debug= and
 =target/release=.  If the library lives elsewhere, set:
 
 #+begin_src emacs-lisp
@@ -92,6 +105,23 @@ The facade searches next to =fd-fairy.el=, then in =target/debug= and
 
 or set the =FD_FAIRY_MODULE= environment variable.  The legacy
 =UDP_MODULE= variable is still accepted.
+
+* MELPA and local Rust builds
+
+MELPA builds Elisp only.  The recipe should ship the Rust source and let the
+user compile it locally:
+
+#+begin_src emacs-lisp
+(fd-fairy
+ :fetcher git
+ :url "https://git.gay/agnes-li/fd-fairy.git"
+ :files ("fd-fairy.el" "Cargo.toml" "Cargo.lock" "src" "COPYING" "README.org"))
+#+end_src
+
+Prebuilt binaries are deliberately not used: an Emacs module is tied to the
+user's Emacs module ABI, operating system, libc, and CPU architecture.  The
+package never invokes Cargo at load time. Users run =fd-fairy-build-module=
+once, or install a distribution package such as the Guix package.
 
 * Usage
 
@@ -115,8 +145,8 @@ or set the =FD_FAIRY_MODULE= environment variable.  The legacy
 #+end_src
 
 =payload= must be a unibyte string.  The filter receives
-=(PROC BYTES FDS)=; this is the one deliberate difference from
-=make-network-process= filters.  A sentinel receives =(PROC EVENT)=.
+=(PROC BYTES FDS)=. This is the one deliberate difference from
+=make-network-process= filters. A sentinel receives =(PROC EVENT)=.
 
 * Public API
 
@@ -169,7 +199,7 @@ maak test-module   # module tests only
 maak test-ewc      # vendored ewc proof-of-concept tests only
 #+end_src
 
-The tests use a Python fixture server and a sender fixture; no compositor is
+The tests use a Python fixture server and a sender fixture. No compositor is
 required.  =maak load= opens an Emacs with the facade loaded, and
 =maak demo= runs the live ewx Wayland shm demo.
 
@@ -185,11 +215,11 @@ through its public Lisp API.
 * Limitations
 
 - AF_UNIX, =SOCK_STREAM=, and local family only.
-- Binary coding only; text coding is not implemented.
+- Binary coding only, text coding is not implemented.
 - No =:nowait= and no server/accept support yet.
 - The Elisp facade's API names retain =unix-domain-process-*= for continuity.
-- Received descriptors are owned by the caller; close them explicitly when
-  possible.  They are also closed by GC if dropped.
+- Received descriptors are owned by the caller, close them explicitly when
+  possible. They are also closed by GC if dropped.
 
 * License
 

@@ -3,6 +3,12 @@
 ;; Copyright (C) 2026  Jo
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
+;; Author: Jo <agnes.li@mf.me>
+;; Maintainer: Jo <agnes.li@mf.me>
+;; Version: 0.1.0
+;; Package-Requires: ((emacs "28.2"))
+;; Keywords: processes comm
+;; URL: https://git.gay/agnes-li/fd-fairy
 
 ;; This file is part of fd-fairy.
 
@@ -80,6 +86,19 @@ variable."
 
 (defvaralias 'unix-domain-process-module-file 'fd-fairy-module-file)
 
+(defcustom fd-fairy-build-directory
+  (expand-file-name "fd-fairy"
+                    (or (getenv "XDG_CACHE_HOME")
+                        (expand-file-name "~/.cache")))
+  "Directory used for local fd-fairy Cargo builds."
+  :type 'directory
+  :group 'fd-fairy)
+
+(defcustom fd-fairy-cargo-program "cargo"
+  "Cargo executable used by `fd-fairy-build-module'."
+  :type 'string
+  :group 'fd-fairy)
+
 ;; The pipe must not keep the process facade alive: Emacs keeps every process
 ;; in a global list, so a strong reference from the pipe's filter to the facade
 ;; would be a permanent cycle.  The pipe filter looks the facade up here, and
@@ -87,19 +106,53 @@ variable."
 (defvar unix-domain-process--by-pipe (make-hash-table :test #'eq :weakness 'value)
   "Map wakeup pipe processes to their `unix-domain-process' facades.")
 
+(defun fd-fairy--source-directory ()
+  "Return the directory containing fd-fairy.el and its Rust source."
+  (file-name-directory
+   (or (locate-library "fd-fairy")
+       load-file-name
+       buffer-file-name
+       default-directory)))
+
+(defun fd-fairy--module-names ()
+  "Return plausible shared-library filenames for this platform."
+  (let ((suffix (or module-file-suffix ".so")))
+    (delete-dups
+     (list (concat "libfd_fairy" suffix)
+           "libfd_fairy.so"
+           "libfd_fairy.dylib"
+           "fd_fairy.dll"))))
+
+(defun fd-fairy--built-module-paths ()
+  "Return release/debug module paths under `fd-fairy-build-directory'."
+  (let ((names (fd-fairy--module-names)))
+    (append
+     (mapcar (lambda (name)
+               (expand-file-name (concat "target/release/" name)
+                                 fd-fairy-build-directory))
+             names)
+     (mapcar (lambda (name)
+               (expand-file-name (concat "target/debug/" name)
+                                 fd-fairy-build-directory))
+             names))))
+
 (defun unix-domain-process--module-candidates ()
   "Return candidate shared-library paths for the dynamic module."
-  (let* ((here (file-name-directory
-                (or load-file-name buffer-file-name default-directory)))
-         (suffix (or module-file-suffix ".so"))
-         (name (concat "libfd_fairy" suffix)))
+  (let* ((here (fd-fairy--source-directory))
+         (names (fd-fairy--module-names)))
     (delq nil
-          (list fd-fairy-module-file
-                (getenv "FD_FAIRY_MODULE")
-                (getenv "UDP_MODULE")
-                (expand-file-name name here)
-                (expand-file-name (concat "target/debug/" name) here)
-                (expand-file-name (concat "target/release/" name) here)))))
+          (append
+           (list fd-fairy-module-file
+                 (getenv "FD_FAIRY_MODULE")
+                 (getenv "UDP_MODULE"))
+           (fd-fairy--built-module-paths)
+           (mapcar (lambda (name) (expand-file-name name here)) names)
+           (mapcar (lambda (name)
+                     (expand-file-name (concat "target/debug/" name) here))
+                   names)
+           (mapcar (lambda (name)
+                     (expand-file-name (concat "target/release/" name) here))
+                   names)))))
 
 (defun unix-domain-process--load-module ()
   "Load the fd-fairy dynamic module if it is not loaded yet."
@@ -107,10 +160,56 @@ variable."
     (let ((file (cl-find-if #'file-exists-p
                             (unix-domain-process--module-candidates))))
       (unless file
-        (error "Cannot find the fd-fairy module; set `fd-fairy-module-file' or FD_FAIRY_MODULE"))
+        (error "Cannot find the fd-fairy module. Run M-x fd-fairy-build-module, or set `fd-fairy-module-file' or FD_FAIRY_MODULE"))
       (module-load file))))
 
-(unix-domain-process--load-module)
+(defun unix-domain-process--ensure-module ()
+  "Load the dynamic module on first use."
+  (unless (fboundp 'up-connect)
+    (unix-domain-process--load-module)))
+
+(defun fd-fairy-build-module ()
+  "Build the fd-fairy Rust module with Cargo.
+The release library is written under `fd-fairy-build-directory'.  This
+command deliberately does not download prebuilt binaries."
+  (interactive)
+  (let* ((source (fd-fairy--source-directory))
+         (manifest (expand-file-name "Cargo.toml" source))
+         (cargo (executable-find fd-fairy-cargo-program))
+         (build-directory (expand-file-name fd-fairy-build-directory))
+         (target (or (cl-find-if #'file-exists-p
+                                 (fd-fairy--built-module-paths))
+                     (expand-file-name
+                      (concat "target/release/"
+                              (if (eq system-type 'windows-nt)
+                                  "fd_fairy.dll"
+                                "libfd_fairy.so"))
+                      build-directory)))
+         (default-directory source)
+         (process-environment
+          (cons (concat "CARGO_TARGET_DIR=" build-directory)
+                process-environment))
+         (buffer (get-buffer-create "*fd-fairy-build*")))
+    (unless (file-exists-p manifest)
+      (error "fd-fairy Rust source is missing: %s" manifest))
+    (unless cargo
+      (error "Cargo not found; install a Rust toolchain or set `fd-fairy-cargo-program'"))
+    (make-directory build-directory t)
+    (with-current-buffer buffer
+      (erase-buffer))
+    (message "Building fd-fairy in %s..." build-directory)
+    (let ((status (call-process cargo nil buffer t
+                                "build" "--release"
+                                "--manifest-path" manifest)))
+      (unless (zerop status)
+        (display-buffer buffer)
+        (error "fd-fairy build failed with status %s; see %s"
+               status (buffer-name buffer)))
+      (setq target (or (cl-find-if #'file-exists-p
+                                   (fd-fairy--built-module-paths))
+                       target))
+      (message "Built %s" target)
+      target)))
 
 (cl-defstruct (unix-domain-process (:constructor unix-domain-process--make)
                                    (:copier nil))
@@ -152,6 +251,7 @@ Accepted keyword arguments:
 
 Returns a `unix-domain-process' structure.  Connecting is synchronous; incoming
 data is delivered asynchronously via the filter or buffer."
+  (unix-domain-process--ensure-module)
   (let ((name nil)
         (buffer nil)
         (filter nil)
@@ -381,6 +481,7 @@ Calls PROC's sentinel with \"deleted\\n\" if it was open."
 (defun unix-domain-process-open-file (path)
   "Open PATH read-write and return an owned fd handle.
 The descriptor is closed by `unix-domain-process-close-fd' or on GC."
+  (unix-domain-process--ensure-module)
   (up-open-file (expand-file-name path)))
 
 (defun unix-domain-process-write-fd (fd data &optional offset)
@@ -390,6 +491,7 @@ DATA must be a unibyte string; OFFSET defaults to zero."
     (signal 'wrong-type-argument (list 'stringp data)))
   (when (multibyte-string-p data)
     (signal 'wrong-type-argument (list 'unibyte-string-p data)))
+  (unix-domain-process--ensure-module)
   (let ((offset (or offset 0)))
     (unless (and (integerp offset) (>= offset 0))
       (error "Invalid file offset %S" offset))
@@ -398,15 +500,18 @@ DATA must be a unibyte string; OFFSET defaults to zero."
 (defun unix-domain-process-fd-number (fd)
   "Return the integer descriptor number of FD.
 Signals an error if the handle has already been closed."
+  (unix-domain-process--ensure-module)
   (up-fd-number fd))
 
 (defun unix-domain-process-close-fd (fd)
   "Close the fd handle FD.  Idempotent."
+  (unix-domain-process--ensure-module)
   (up-close-fd fd)
   nil)
 
 (defun unix-domain-process-fd-p (object)
   "Return non-nil if OBJECT is a user-ptr that can be used as an fd handle."
+  (unix-domain-process--ensure-module)
   (up-fd-p object))
 
 (defun unix-domain-process-get (proc prop)
