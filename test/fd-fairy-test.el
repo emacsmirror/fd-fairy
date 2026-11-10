@@ -454,6 +454,46 @@ Process output (and therefore pipe filters) while waiting."
       (fd-fairy-process-close-fd fd)
       (delete-file file))))
 
+
+(ert-deftest udp-build-cache-invalidation ()
+  "Source changes move the build cache; old unhashed caches are detected."
+  (let* ((root (make-temp-file "fd-fairy-cache-" t))
+         (source (expand-file-name "source" root))
+         (src (expand-file-name "src" source))
+         (cache (expand-file-name "cache" root))
+         (manifest (expand-file-name "Cargo.toml" source))
+         (rust-file (expand-file-name "lib.rs" src)))
+    (unwind-protect
+        (progn
+          (make-directory src t)
+          (with-temp-file manifest
+            (insert "[package]\nname = \"probe\"\nversion = \"0.0.0\"\n"))
+          (with-temp-file rust-file
+            (insert "pub fn value() -> u32 { 1 }\n"))
+          (let ((fd-fairy-build-directory cache))
+            (let ((first-hash (fd-fairy--source-hash source)))
+              (should (stringp first-hash))
+              (should (equal (file-name-directory
+                              (fd-fairy--build-directory source))
+                             (file-name-as-directory cache)))
+              (with-temp-file rust-file
+                (insert "pub fn value() -> u32 { 2 }\n"))
+              (should-not (equal (fd-fairy--source-hash source)
+                                 first-hash))
+              (make-directory (expand-file-name "release" cache) t)
+              (with-temp-file (expand-file-name "release/libfd_fairy.so" cache)
+                (insert "stale"))
+              (should (fd-fairy--stale-build-p))
+              (delete-directory (expand-file-name "release" cache) t)
+              (make-directory
+               (expand-file-name "0123456789abcdef/release" cache) t)
+              (with-temp-file
+                  (expand-file-name
+                   "0123456789abcdef/release/libfd_fairy.so" cache)
+                (insert "older hash"))
+              (should (fd-fairy--stale-build-p)))))
+      (delete-directory root t))))
+
 (provide 'fd-fairy-test)
 
 ;;; fd-fairy-test.el ends here

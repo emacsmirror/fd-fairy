@@ -73,9 +73,14 @@ M-x fd-fairy-build-module
 #+end_src
 
 This runs =cargo build --release= using the Rust source shipped with the
-package and writes the module under =fd-fairy-build-directory=, which defaults
-to =~/.cache/fd-fairy=.  The loader checks that directory automatically.  The
-command is explicit and never downloads a prebuilt binary.
+package and writes the module under a hash-keyed subdirectory of
+=fd-fairy-build-directory=, which defaults to =~/.cache/fd-fairy=.  The hash
+covers the Rust sources, =Cargo.toml=, =Cargo.lock=, and the platform/module
+suffix.  A source change therefore produces a new cache
+directory instead of silently reusing a stale module.  If only an old
+unhashed cache is present, the loader reports that it is stale and asks you to
+rerun =M-x fd-fairy-build-module=.  The command is explicit and never
+downloads a prebuilt binary.
 
 #+begin_src shell
 maak guix
@@ -94,9 +99,10 @@ Put this repository on =load-path= and load the facade:
 #+end_src
 
 The facade is lazy: =require= works without a native module, and the module is
-loaded on first use.  It searches =fd-fairy-module-file=, =FD_FAIRY_MODULE=,
-the local build cache, then next to =fd-fairy.el= in =target/debug= and
-=target/release=.  If the library lives elsewhere, set:
+loaded on first use.  It searches =fd-fairy-module-file= and =FD_FAIRY_MODULE=
+first, then a module bundled next to =fd-fairy.el=, then the hash-keyed local
+cache, and finally source-tree =target/debug= and =target/release= builds.  If
+the library lives elsewhere, set:
 
 #+begin_src emacs-lisp
 (setq fd-fairy-module-file "/path/to/libfd_fairy.so")
@@ -210,7 +216,7 @@ unbounded memory.
 * Testing
 
 #+begin_src shell
-maak test          # 15 module tests + 4 ewc fd-passing tests
+maak test          # 16 module tests + 4 ewc fd-passing tests
 maak test-module   # module tests only
 maak test-ewc      # vendored ewc proof-of-concept tests only
 #+end_src

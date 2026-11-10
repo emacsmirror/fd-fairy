@@ -88,7 +88,7 @@ variable."
   (expand-file-name "fd-fairy"
                     (or (getenv "XDG_CACHE_HOME")
                         (expand-file-name "~/.cache")))
-  "Directory used for local fd-fairy Cargo builds."
+  "Root directory for hash-keyed local fd-fairy Cargo builds."
   :type 'directory
   :group 'fd-fairy)
 
@@ -121,29 +121,96 @@ variable."
            "libfd_fairy.dylib"
            "fd_fairy.dll"))))
 
+(defun fd-fairy--ensure-emacs-version ()
+  "Signal unless this Emacs satisfies fd-fairy's minimum version."
+  (unless (version<= "28.2" emacs-version)
+    (error "Emacs 28.2 or newer is required (running %s)" emacs-version)))
+
+(defun fd-fairy--source-hash (&optional source)
+  "Return a stable hash of SOURCE's Rust inputs and platform identity.
+Return nil when the Rust source is not available."
+  (let* ((source (or source (fd-fairy--source-directory)))
+         (manifest (expand-file-name "Cargo.toml" source))
+         (lock (expand-file-name "Cargo.lock" source))
+         (src (expand-file-name "src" source))
+         (files (append
+                 (when (file-readable-p manifest) (list manifest))
+                 (when (file-readable-p lock) (list lock))
+                 (when (file-directory-p src)
+                   (directory-files-recursively src "\\.rs\\'")))))
+    (when (and (file-readable-p manifest) files)
+      (let ((payload
+             (mapconcat
+              (lambda (file)
+                (concat (file-relative-name file source) "\0"
+                        (with-temp-buffer
+                          (insert-file-contents-literally file)
+                          (buffer-string))
+                        "\0"))
+              (sort (delete-dups files) #'string<)
+              "")))
+        (substring
+         (secure-hash 'sha256
+                      (concat system-configuration "\0"
+                              (or module-file-suffix "") "\0" payload))
+         0 16)))))
+
+(defun fd-fairy--build-directory (&optional source)
+  "Return the hash-keyed build directory for SOURCE, or nil."
+  (let ((hash (fd-fairy--source-hash source)))
+    (and hash (expand-file-name hash fd-fairy-build-directory))))
+
 (defun fd-fairy--built-module-paths ()
-  "Return module paths under `fd-fairy-build-directory'.
-Cargo uses fd-fairy-build-directory as CARGO_TARGET_DIR, so release and
-debug artifacts live directly below it.  The target/ variants are kept for
-compatibility with builds made with a conventional CARGO_TARGET_DIR."
-  (let ((names (fd-fairy--module-names)))
-    (append
-     (mapcar (lambda (name)
-               (expand-file-name (concat "release/" name)
-                                 fd-fairy-build-directory))
-             names)
-     (mapcar (lambda (name)
-               (expand-file-name (concat "debug/" name)
-                                 fd-fairy-build-directory))
-             names)
-     (mapcar (lambda (name)
-               (expand-file-name (concat "target/release/" name)
-                                 fd-fairy-build-directory))
-             names)
-     (mapcar (lambda (name)
-               (expand-file-name (concat "target/debug/" name)
-                                 fd-fairy-build-directory))
-             names))))
+  "Return module paths under the current source's hash build directory."
+  (let ((directory (fd-fairy--build-directory))
+        (names (fd-fairy--module-names)))
+    (when directory
+      (append
+       (mapcar (lambda (name)
+                 (expand-file-name (concat "release/" name) directory))
+               names)
+       (mapcar (lambda (name)
+                 (expand-file-name (concat "debug/" name) directory))
+               names)
+       ;; Compatibility with Cargo's conventional target/ layout.
+       (mapcar (lambda (name)
+                 (expand-file-name (concat "target/release/" name)
+                                   directory))
+               names)
+       (mapcar (lambda (name)
+                 (expand-file-name (concat "target/debug/" name)
+                                   directory))
+               names)))))
+
+(defun fd-fairy--stale-build-p ()
+  "Return non-nil if an obsolete local build cache exists."
+  (let* ((names (fd-fairy--module-names))
+         (current (fd-fairy--build-directory))
+         (root fd-fairy-build-directory))
+    (or
+     ;; Pre-hash cache layout.
+     (cl-some
+      (lambda (name)
+        (or (file-exists-p
+             (expand-file-name (concat "release/" name) root))
+            (file-exists-p
+             (expand-file-name (concat "target/release/" name) root))))
+      names)
+     ;; Hash directories for a different source/Emacs identity.
+     (when (file-directory-p root)
+       (cl-some
+        (lambda (directory)
+          (and (not (equal directory current))
+               (string-match-p "\\`[0-9a-f]+\\'" (file-name-nondirectory directory))
+               (cl-some
+                (lambda (name)
+                  (or (file-exists-p
+                       (expand-file-name (concat "release/" name) directory))
+                      (file-exists-p
+                       (expand-file-name (concat "target/release/" name)
+                                         directory))))
+                names)))
+        (directory-files root t "\\`[0-9a-f]+\\'"))))))
 
 (defun fd-fairy-process--module-candidates ()
   "Return candidate shared-library paths for the dynamic module."
@@ -154,8 +221,8 @@ compatibility with builds made with a conventional CARGO_TARGET_DIR."
            (list fd-fairy-module-file
                  (getenv "FD_FAIRY_MODULE")
                  (getenv "UDP_MODULE"))
-           (fd-fairy--built-module-paths)
            (mapcar (lambda (name) (expand-file-name name here)) names)
+           (fd-fairy--built-module-paths)
            (mapcar (lambda (name)
                      (expand-file-name (concat "target/debug/" name) here))
                    names)
@@ -165,11 +232,14 @@ compatibility with builds made with a conventional CARGO_TARGET_DIR."
 
 (defun fd-fairy-process--load-module ()
   "Load the fd-fairy dynamic module if it is not loaded yet."
+  (fd-fairy--ensure-emacs-version)
   (unless (fboundp 'fd-fairy-up-connect)
     (let ((file (cl-find-if #'file-exists-p
                             (fd-fairy-process--module-candidates))))
       (unless file
-        (error "Cannot find the fd-fairy module.  Run M-x fd-fairy-build-module, or set `fd-fairy-module-file' or FD_FAIRY_MODULE"))
+        (if (fd-fairy--stale-build-p)
+            (error "The fd-fairy build cache is stale for the current source; run M-x fd-fairy-build-module")
+          (error "Cannot find the fd-fairy module.  Run M-x fd-fairy-build-module, or set `fd-fairy-module-file' or FD_FAIRY_MODULE")))
       (module-load file))))
 
 (defun fd-fairy-process--ensure-module ()
@@ -179,13 +249,16 @@ compatibility with builds made with a conventional CARGO_TARGET_DIR."
 
 (defun fd-fairy-build-module ()
   "Build the fd-fairy Rust module with Cargo.
-The release library is written under `fd-fairy-build-directory'.  This
-command deliberately does not download prebuilt binaries."
+The release library is written under a hash-keyed subdirectory of
+`fd-fairy-build-directory'.  This command deliberately does not download
+prebuilt binaries."
   (interactive)
+  (fd-fairy--ensure-emacs-version)
   (let* ((source (fd-fairy--source-directory))
          (manifest (expand-file-name "Cargo.toml" source))
          (cargo (executable-find fd-fairy-cargo-program))
-         (build-directory (expand-file-name fd-fairy-build-directory))
+         (build-directory (or (fd-fairy--build-directory source)
+                              (error "Cannot hash fd-fairy Rust source")))
          (target (or (cl-find-if #'file-exists-p
                                  (fd-fairy--built-module-paths))
                      (expand-file-name
