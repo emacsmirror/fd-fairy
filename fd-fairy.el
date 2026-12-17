@@ -59,19 +59,19 @@
 
 (require 'cl-lib)
 
-(declare-function fd-fairy-up-connect "fd-fairy" (path))
-(declare-function fd-fairy-up-start "fd-fairy" (conn pipe-process))
-(declare-function fd-fairy-up-send "fd-fairy" (conn data fds))
-(declare-function fd-fairy-up-recv "fd-fairy" (conn))
-(declare-function fd-fairy-up-clear-wakeup "fd-fairy" (conn))
-(declare-function fd-fairy-up-status "fd-fairy" (conn))
-(declare-function fd-fairy-up-close "fd-fairy" (conn))
-(declare-function fd-fairy-up-live-p "fd-fairy" (conn))
-(declare-function fd-fairy-up-open-file "fd-fairy" (path))
-(declare-function fd-fairy-up-write-fd "fd-fairy" (handle data offset))
-(declare-function fd-fairy-up-fd-number "fd-fairy" (handle))
-(declare-function fd-fairy-up-close-fd "fd-fairy" (handle))
-(declare-function fd-fairy-up-fd-p "fd-fairy" (value))
+(declare-function fd-fairy-up-connect "ext:libfd_fairy" (path))
+(declare-function fd-fairy-up-start "ext:libfd_fairy" (conn pipe-process))
+(declare-function fd-fairy-up-send "ext:libfd_fairy" (conn data fds))
+(declare-function fd-fairy-up-recv "ext:libfd_fairy" (conn))
+(declare-function fd-fairy-up-clear-wakeup "ext:libfd_fairy" (conn))
+(declare-function fd-fairy-up-status "ext:libfd_fairy" (conn))
+(declare-function fd-fairy-up-close "ext:libfd_fairy" (conn))
+(declare-function fd-fairy-up-live-p "ext:libfd_fairy" (conn))
+(declare-function fd-fairy-up-open-file "ext:libfd_fairy" (path))
+(declare-function fd-fairy-up-write-fd "ext:libfd_fairy" (handle data offset))
+(declare-function fd-fairy-up-fd-number "ext:libfd_fairy" (handle))
+(declare-function fd-fairy-up-close-fd "ext:libfd_fairy" (handle))
+(declare-function fd-fairy-up-fd-p "ext:libfd_fairy" (value))
 
 (defgroup fd-fairy nil
   "AF_UNIX processes with file-descriptor passing."
@@ -456,9 +456,11 @@ If the facade has been garbage-collected, delete the orphaned pipe."
     (setf (fd-fairy-process-pipe proc) nil)
     ;; Close the socket BEFORE deleting the pipe.  The module may write one
     ;; final wakeup byte during teardown; deleting the pipe first would turn
-    ;; that write into SIGPIPE.
+    ;; that write into SIGPIPE.  `fd-fairy-up-close' is idempotent: the
+    ;; module's close returns early when the connection is already closed,
+    ;; so a second teardown (for example after a remote close) is harmless.
     (when handle
-      (ignore-errors (fd-fairy-up-close handle)))
+      (fd-fairy-up-close handle))
     (when pipe
       (remhash pipe fd-fairy-process--by-pipe)
       (when (process-live-p pipe)
