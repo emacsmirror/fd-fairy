@@ -1,6 +1,6 @@
 ;;; fd-fairy-test.el --- M1 tests -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2026  Jo
+;; Copyright (C) 2026  Agnes
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
 

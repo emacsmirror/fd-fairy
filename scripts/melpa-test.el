@@ -1,6 +1,6 @@
 ;;; melpa-test.el --- container test for the fd-fairy MELPA recipe -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2026  Jo
+;; Copyright (C) 2026  Agnes
 
 ;; This file is not part of GNU Emacs.
 

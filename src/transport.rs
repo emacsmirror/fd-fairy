@@ -17,6 +17,8 @@
 //!   queued, and is released by `fd-fairy-up-recv` or by close.
 //! - No `unsafe` code: every system call goes through std or rustix, which
 //!   hand out and accept owned or borrowed descriptors.
+//!
+//! Assisted-by: DeepSeek:V4.1-Flash-1214
 
 use std::cell::{Ref, RefCell};
 use std::collections::VecDeque;

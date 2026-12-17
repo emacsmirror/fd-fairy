@@ -1,5 +1,5 @@
 #+TITLE: fd-fairy — Design and Plan
-#+AUTHOR: Jo + Reasonix
+#+AUTHOR: Agnes + Reasonix
 #+DATE: 2026-11-03
 #+STARTUP: overview
 #+OPTIONS: toc:2 num:nil ^:{}

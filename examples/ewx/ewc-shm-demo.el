@@ -1,6 +1,6 @@
 ;;; ewc-shm-demo.el --- M3 shm surface demo -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2026  Jo
+;; Copyright (C) 2026  Agnes
 
 ;; This file is not part of GNU Emacs.
 

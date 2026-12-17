@@ -1,10 +1,11 @@
 ;;; fd-fairy.el --- AF_UNIX processes with SCM_RIGHTS fd passing -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2026  Jo
+;; Copyright (C) 2026  Agnes
 
 ;; SPDX-License-Identifier: GPL-3.0-or-later
-;; Author: Jo <agnes.li@mf.me>
-;; Maintainer: Jo <agnes.li@mf.me>
+;; Author: Agnes <agnes.li@mf.me>
+;; Maintainer: Agnes <agnes.li@mf.me>
+;; Assisted-by: DeepSeek:V4.1-Flash-1017
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "28.2"))
 ;; Keywords: processes comm

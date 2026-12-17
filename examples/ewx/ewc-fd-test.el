@@ -1,6 +1,6 @@
 ;;; ewc-fd-test.el --- FD-passing tests for the vendored ewc -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2026  Jo
+;; Copyright (C) 2026  Agnes
 
 ;; This file is not part of GNU Emacs.
 
