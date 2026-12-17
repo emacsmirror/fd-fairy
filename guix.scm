@@ -14,8 +14,8 @@
  (guix packages)
  (llama packages build-tools))
 
-(define commit "accff9c7253d7377a4388d070cfef5755d687edc")
-(define sha256 "0wpzw2mrndhrlknhs192i2s943bf24s3n9insf8j1vkdpdcwnmsl")
+(define commit "e09ff60b0df8cc929e04857208b8f02a547bb32c")
+(define sha256 "1gmgr1x9s1m5pgi030dfxcr23yj7vgpzwpqxj8asmidfrsl2b152")
 
 (define fd-fairy
   (package
@@ -108,6 +108,10 @@ over the Wayland socket, but the transport is protocol-agnostic.")
   (crate-source "anyhow" "1.0.104"
                 "0w34jjcm02p5g9kvsjr1dvpw0zs2fi7igi6nr414fkm5gz85w2ik"))
 
+(define rust-bitflags-2.13.2
+  (crate-source "bitflags" "2.13.2"
+                "01hbgjwvid66850fzi76mvn5f2bqycx6sf165ng1kfjqq9bl1v9x"))
+
 (define rust-ctor-0.6.3
   (crate-source "ctor" "0.6.3"
                 "03jrw316acxl3vld3wvl5m8jkj0mwwbssx7i06sb5blg4ww02kj2"))
@@ -148,6 +152,10 @@ over the Wayland socket, but the transport is protocol-agnostic.")
   (crate-source "emacs_module" "0.23.0"
                 "07kwgvkykm6y7hysbrrff0s5jxsyc19d919k1fnbsgr7jy71rfx2"))
 
+(define rust-errno-0.3.15
+  (crate-source "errno" "0.3.15"
+                "0xj7g0gdrgylxchyzxpfvvb5322j87zbhgal3pjr1fyfyiw6wpg3"))
+
 (define rust-fnv-1.0.7
   (crate-source "fnv" "1.0.7"
                 "1hc2mcqha06aibcaza94vbi81j6pr9a1bbxrxjfhc91zin8yr7iz"))
@@ -160,6 +168,10 @@ over the Wayland socket, but the transport is protocol-agnostic.")
   (crate-source "libc" "0.2.189"
                 "1whjfs375vlng2q6yrbzs73cvp5lm3w1n2gfqajb2vgf7zg3xbry"))
 
+(define rust-linux-raw-sys-0.12.1
+  (crate-source "linux-raw-sys" "0.12.1"
+                "0lwasljrqxjjfk9l2j8lyib1babh2qjlnhylqzl01nihw14nk9ij"))
+
 (define rust-proc-macro2-1.0.107
   (crate-source "proc-macro2" "1.0.107"
                 "1nb6ly8kp65f724kj73ippc7lvydss24sm2vagk6qpklpg4pwplq"))
@@ -167,6 +179,10 @@ over the Wayland socket, but the transport is protocol-agnostic.")
 (define rust-quote-1.0.47
   (crate-source "quote" "1.0.47"
                 "00ch0yyzvv6s671ik0kcsbw8nigdaj2g3fr61kcahwx48aqlvgqz"))
+
+(define rust-rustix-1.1.6
+  (crate-source "rustix" "1.1.6"
+                "1ajqv2zxmfms30hhvp5bdzpixn5xqnz7s871vpa56h99wm16grz5"))
 
 (define rust-strsim-0.11.1
   (crate-source "strsim" "0.11.1"
@@ -192,6 +208,14 @@ over the Wayland socket, but the transport is protocol-agnostic.")
   (crate-source "unicode-ident" "1.0.24"
                 "0xfs8y1g7syl2iykji8zk5hgfi5jw819f5zsrbaxmlzwsly33r76"))
 
+(define rust-windows-link-0.2.1
+  (crate-source "windows-link" "0.2.1"
+                "1rag186yfr3xx7piv5rg8b6im2dwcf8zldiflvb22xbzwli5507h"))
+
+(define rust-windows-sys-0.61.2
+  (crate-source "windows-sys" "0.61.2"
+                "1z7k3y9b6b5h52kid57lvmvm05362zv1v8w0gc7xyv5xphlp44xf"))
+
 (define ssss-separator 'end-of-crates)
 
 
@@ -199,28 +223,36 @@ over the Wayland socket, but the transport is protocol-agnostic.")
 ;;; Cargo inputs.
 ;;;
 
-(define-cargo-inputs lookup-cargo-inputs
-                     (fd-fairy =>
-                               (list rust-anyhow-1.0.104
-                                     rust-ctor-0.6.3
-                                     rust-ctor-proc-macro-0.0.7
-                                     rust-darling-0.21.3
-                                     rust-darling-core-0.21.3
-                                     rust-darling-macro-0.21.3
-                                     rust-dtor-0.1.1
-                                     rust-dtor-proc-macro-0.0.6
-                                     rust-emacs-0.23.0
-                                     rust-emacs-macros-0.22.0
-                                     rust-emacs-module-0.23.0
-                                     rust-fnv-1.0.7
-                                     rust-ident-case-1.0.1
-                                     rust-libc-0.2.189
-                                     rust-proc-macro2-1.0.107
-                                     rust-quote-1.0.47
-                                     rust-strsim-0.11.1
-                                     rust-syn-2.0.119
-                                     rust-syn-3.0.9
-                                     rust-thiserror-2.0.21
-                                     rust-thiserror-impl-2.0.21
-                                     rust-unicode-ident-1.0.24)))
+(define-cargo-inputs
+ lookup-cargo-inputs
+ (fd-fairy =>
+           (list rust-anyhow-1.0.104
+                 rust-bitflags-2.13.2
+                 rust-ctor-0.6.3
+                 rust-ctor-proc-macro-0.0.7
+                 rust-darling-0.21.3
+                 rust-darling-core-0.21.3
+                 rust-darling-macro-0.21.3
+                 rust-dtor-0.1.1
+                 rust-dtor-proc-macro-0.0.6
+                 rust-emacs-0.23.0
+                 rust-emacs-macros-0.22.0
+                 rust-emacs-module-0.23.0
+                 rust-errno-0.3.15
+                 rust-fnv-1.0.7
+                 rust-ident-case-1.0.1
+                 rust-libc-0.2.189
+                 rust-linux-raw-sys-0.12.1
+                 rust-proc-macro2-1.0.107
+                 rust-quote-1.0.47
+                 rust-rustix-1.1.6
+                 rust-strsim-0.11.1
+                 rust-syn-2.0.119
+                 rust-syn-3.0.9
+                 rust-thiserror-2.0.21
+                 rust-thiserror-impl-2.0.21
+                 rust-unicode-ident-1.0.24
+                 rust-windows-link-0.2.1
+                 rust-windows-sys-0.61.2)))
+
 emacs-fd-fairy
