@@ -15,20 +15,29 @@
 //!   on GC or by `fd-fairy-up-close-fd`.
 //! - A bounded queue provides backpressure: the reader waits when 4 MiB are
 //!   queued, and is released by `fd-fairy-up-recv` or by close.
+//! - No `unsafe` code: every system call goes through std or rustix, which
+//!   hand out and accept owned or borrowed descriptors.
 
-use std::cell::RefCell;
+use std::cell::{Ref, RefCell};
 use std::collections::VecDeque;
-use std::ffi::CString;
-use std::io::{self, Write};
-use std::mem::{size_of, size_of_val, zeroed};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::fs::{File, OpenOptions};
+use std::io::{self, IoSlice, IoSliceMut, Write};
+use std::mem::MaybeUninit;
+use std::net::Shutdown;
+use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
+use std::os::unix::fs::FileExt;
 use std::os::unix::net::UnixStream;
-use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use emacs::{defun, Env, IntoLisp, Result, Value};
+use rustix::cmsg_space;
+use rustix::net::{
+    recvmsg, sendmsg, RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, ReturnFlags,
+    SendAncillaryBuffer, SendAncillaryMessage, SendFlags,
+};
 
 /// Maximum bytes buffered in the reader queue before the reader blocks.
 const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
@@ -186,7 +195,7 @@ impl Conn {
             && self.shared.is_open()
     }
 
-    fn send(&self, data: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    fn send(&self, data: &[u8], fds: &[&FdHandle]) -> io::Result<()> {
         if data.is_empty() {
             if fds.is_empty() {
                 return Ok(());
@@ -201,15 +210,14 @@ impl Conn {
         let stream = guard.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "process is closed")
         })?;
-        let fd = stream.as_raw_fd();
         let mut offset = 0;
         let mut first = true;
         while offset < data.len() {
             let chunk = &data[offset..];
             let n = if first && !fds.is_empty() {
-                sendmsg_with_fds(fd, chunk, fds)?
+                sendmsg_with_fds(stream, chunk, fds)?
             } else {
-                send_bytes(fd, chunk)?
+                send_bytes(stream, chunk)?
             };
             if n == 0 {
                 return Err(io::Error::new(
@@ -236,9 +244,7 @@ impl Conn {
 
         let stream = self.stream.lock().unwrap().take();
         if let Some(stream) = stream {
-            unsafe {
-                libc::shutdown(stream.as_raw_fd(), libc::SHUT_RDWR);
-            }
+            let _ = stream.shutdown(Shutdown::Both);
             // Dropping the stream closes the descriptor.
             drop(stream);
         }
@@ -255,151 +261,80 @@ impl Drop for Conn {
     }
 }
 
-fn send_bytes(fd: RawFd, data: &[u8]) -> io::Result<usize> {
+fn send_bytes(stream: &UnixStream, data: &[u8]) -> io::Result<usize> {
     loop {
-        let n = unsafe {
-            libc::send(
-                fd,
-                data.as_ptr() as *const libc::c_void,
-                data.len(),
-                libc::MSG_NOSIGNAL,
-            )
-        };
-        if n >= 0 {
-            return Ok(n as usize);
+        // `impl Write for &UnixStream` sends with MSG_NOSIGNAL, so a peer that
+        // has gone away surfaces as EPIPE instead of SIGPIPE.
+        let mut writer = stream;
+        match writer.write(data) {
+            Ok(n) => return Ok(n),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
         }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
     }
 }
 
-fn sendmsg_with_fds(fd: RawFd, data: &[u8], fds: &[RawFd]) -> io::Result<usize> {
-    let fd_bytes = size_of_val(fds);
-    let space = unsafe { libc::CMSG_SPACE(fd_bytes as libc::c_uint) } as usize;
-    // `Vec<u64>` guarantees alignment suitable for `struct cmsghdr`.
-    let words = space.div_ceil(size_of::<u64>());
-    let mut control = vec![0u64; words];
-
-    let mut iov = libc::iovec {
-        iov_base: data.as_ptr() as *mut libc::c_void,
-        iov_len: data.len(),
-    };
-    let mut msg: libc::msghdr = unsafe { zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = space as _;
-
-    unsafe {
-        let cmsg = libc::CMSG_FIRSTHDR(&msg);
-        if cmsg.is_null() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "control message buffer is too small",
-            ));
-        }
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(fd_bytes as libc::c_uint) as _;
-        ptr::copy_nonoverlapping(
-            fds.as_ptr() as *const u8,
-            libc::CMSG_DATA(cmsg),
-            fd_bytes,
-        );
+fn sendmsg_with_fds(stream: &UnixStream, data: &[u8], fds: &[&FdHandle]) -> io::Result<usize> {
+    // Hold the handle locks so the descriptors cannot be closed while the
+    // kernel reads the borrowed descriptors out of the control message.
+    let guards: Vec<_> = fds
+        .iter()
+        .map(|handle| handle.file.lock().unwrap())
+        .collect();
+    let mut borrowed = Vec::with_capacity(guards.len());
+    for guard in &guards {
+        let file = guard.as_ref().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "file descriptor is closed")
+        })?;
+        borrowed.push(file.as_fd());
     }
 
+    let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS_PER_READ))];
+    let mut control = SendAncillaryBuffer::new(&mut space);
+    control.push(SendAncillaryMessage::ScmRights(&borrowed));
+
     loop {
-        let n = unsafe { libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL) };
-        if n >= 0 {
-            return Ok(n as usize);
+        match sendmsg(
+            stream,
+            &[IoSlice::new(data)],
+            &mut control,
+            SendFlags::NOSIGNAL,
+        ) {
+            Ok(n) => return Ok(n),
+            Err(error) if error == rustix::io::Errno::INTR => continue,
+            Err(error) => return Err(error.into()),
         }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
     }
 }
 
-fn recvmsg(fd: RawFd, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
-    let fd_bytes = MAX_FDS_PER_READ * size_of::<RawFd>();
-    let space = unsafe { libc::CMSG_SPACE(fd_bytes as libc::c_uint) } as usize;
-    let words = space.div_ceil(size_of::<u64>());
-    let mut control = vec![0u64; words];
+fn recv_with_fds(stream: &UnixStream, buffer: &mut [u8]) -> io::Result<(usize, Vec<OwnedFd>)> {
+    let mut space = [MaybeUninit::uninit(); cmsg_space!(ScmRights(MAX_FDS_PER_READ))];
+    let mut control = RecvAncillaryBuffer::new(&mut space);
+    let mut iov = [IoSliceMut::new(buffer)];
+    let message = recvmsg(stream, &mut iov, &mut control, RecvFlags::CMSG_CLOEXEC)?;
+    let truncated = message.flags.contains(ReturnFlags::CTRUNC);
 
-    let mut iov = libc::iovec {
-        iov_base: buffer.as_mut_ptr() as *mut libc::c_void,
-        iov_len: buffer.len(),
-    };
-    let mut msg: libc::msghdr = unsafe { zeroed() };
-    msg.msg_iov = &mut iov;
-    msg.msg_iovlen = 1;
-    msg.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    msg.msg_controllen = control.len() * size_of::<u64>();
-
-    let n = loop {
-        let n = unsafe { libc::recvmsg(fd, &mut msg, libc::MSG_CMSG_CLOEXEC) };
-        if n >= 0 {
-            break n as usize;
+    let mut fds = Vec::new();
+    for ancillary in control.drain() {
+        if let RecvAncillaryMessage::ScmRights(iter) = ancillary {
+            fds.extend(iter);
         }
-        let err = io::Error::last_os_error();
-        if err.kind() == io::ErrorKind::Interrupted {
-            continue;
-        }
-        return Err(err);
-    };
-
-    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
-        // Parse and close whatever we did receive; never leak descriptors.
-        let _ = take_fds(&msg);
+    }
+    if truncated {
+        // Dropping `fds` closes whatever arrived before the truncation; never
+        // leak descriptors.
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "ancillary data was truncated",
         ));
     }
-
-    let fds = take_fds(&msg)?;
-    Ok((n, fds))
-}
-
-fn take_fds(msg: &libc::msghdr) -> io::Result<Vec<OwnedFd>> {
-    let mut fds = Vec::new();
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(msg);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET
-                && (*cmsg).cmsg_type == libc::SCM_RIGHTS
-            {
-                let header_len = libc::CMSG_LEN(0) as usize;
-                let total_len = (*cmsg).cmsg_len as usize;
-                if total_len < header_len {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "invalid SCM_RIGHTS control message",
-                    ));
-                }
-                let data_len = total_len - header_len;
-                let count = data_len / size_of::<RawFd>();
-                let data = libc::CMSG_DATA(cmsg) as *const RawFd;
-                for index in 0..count {
-                    let raw = *data.add(index);
-                    fds.push(OwnedFd::from_raw_fd(raw));
-                }
-            }
-            cmsg = libc::CMSG_NXTHDR(msg, cmsg);
-        }
-    }
-    Ok(fds)
+    Ok((message.bytes, fds))
 }
 
 fn read_loop(shared: Arc<Shared>, stream: UnixStream) {
-    let fd = stream.as_raw_fd();
     let mut buffer = vec![0u8; READ_CHUNK];
     loop {
-        match recvmsg(fd, &mut buffer) {
+        match recv_with_fds(&stream, &mut buffer) {
             Ok((0, _)) => {
                 shared.finish(None);
                 break;
@@ -419,76 +354,61 @@ fn read_loop(shared: Arc<Shared>, stream: UnixStream) {
 /// The descriptor is closed when this handle is garbage-collected, or
 /// explicitly by `fd-fairy-up-close-fd`.
 pub struct FdHandle {
-    fd: RawFd,
-    closed: AtomicBool,
+    file: Mutex<Option<File>>,
 }
 
 impl FdHandle {
     fn from_owned(fd: OwnedFd) -> Self {
         Self {
-            fd: fd.into_raw_fd(),
-            closed: AtomicBool::new(false),
+            file: Mutex::new(Some(File::from(fd))),
+        }
+    }
+
+    fn from_file(file: File) -> Self {
+        Self {
+            file: Mutex::new(Some(file)),
         }
     }
 
     fn close(&self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            unsafe {
-                libc::close(self.fd);
-            }
-        }
+        // Dropping the File closes the descriptor.
+        let _ = self.file.lock().unwrap().take();
     }
 
     fn write_at(&self, data: &[u8], offset: i64) -> io::Result<usize> {
         if offset < 0 {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "negative file offset"));
         }
-        let fd = self.number()?;
+        let base = offset as u64;
+        let guard = self.file.lock().unwrap();
+        let file = guard
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "file descriptor is closed"))?;
         let mut written = 0usize;
         while written < data.len() {
-            let remaining = &data[written..];
-            let ret = unsafe {
-                libc::pwrite(
-                    fd,
-                    remaining.as_ptr() as *const libc::c_void,
-                    remaining.len(),
-                    offset + written as i64,
-                )
-            };
-            if ret < 0 {
-                let error = io::Error::last_os_error();
-                if error.kind() == io::ErrorKind::Interrupted {
-                    continue;
+            match file.write_at(&data[written..], base + written as u64) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "pwrite wrote zero bytes",
+                    ));
                 }
-                return Err(error);
+                Ok(n) => written += n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
             }
-            if ret == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "pwrite wrote zero bytes"));
-            }
-            written += ret as usize;
         }
         Ok(written)
     }
 
     fn number(&self) -> io::Result<RawFd> {
-        if self.closed.load(Ordering::SeqCst) {
-            Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                "file descriptor is closed",
-            ))
-        } else {
-            Ok(self.fd)
-        }
-    }
-}
-
-impl Drop for FdHandle {
-    fn drop(&mut self) {
-        if !self.closed.swap(true, Ordering::SeqCst) {
-            unsafe {
-                libc::close(self.fd);
-            }
-        }
+        let guard = self.file.lock().unwrap();
+        guard
+            .as_ref()
+            .map(|file| file.as_raw_fd())
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "file descriptor is closed")
+            })
     }
 }
 
@@ -516,43 +436,19 @@ fn lisp_string_bytes(data: Value<'_>) -> Result<Vec<u8>> {
 }
 
 /// Create a unibyte Lisp string, preserving arbitrary bytes.
+///
+/// `IntoLisp` for `&[u8]` builds the unibyte string with Emacs's
+/// `make_unibyte_string`, without going through UTF-8 validation.
 fn make_unibyte<'e>(env: &'e Env, bytes: &[u8]) -> Result<Value<'e>> {
-    let raw_env = env.raw();
-    let function = unsafe { (*raw_env).make_unibyte_string }.ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "make_unibyte_string is unavailable",
-        )
-    })?;
-    let pointer = if bytes.is_empty() {
-        std::ptr::NonNull::<u8>::dangling().as_ptr()
-    } else {
-        bytes.as_ptr()
-    };
-    let raw = unsafe {
-        function(
-            raw_env,
-            pointer as *const libc::c_char,
-            bytes.len() as isize,
-        )
-    };
-    Ok(unsafe { Value::new(raw, env) })
+    bytes.into_lisp(env)
 }
 
-fn lisp_fd_list(fds: Value<'_>) -> Result<Vec<RawFd>> {
+fn lisp_fd_handles<'e>(fds: Value<'e>) -> Result<Vec<Ref<'e, FdHandle>>> {
     let mut result = Vec::new();
     let mut rest = fds;
     while rest.is_not_nil() {
-        let fd: i64 = rest.car()?;
-        if fd < 0 || fd > i32::MAX as i64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("invalid file descriptor: {fd}"),
-            )
-            .into());
-        }
-        result.push(fd as RawFd);
-        rest = rest.cdr()?;
+        result.push(rest.car::<Value>()?.into_ref::<FdHandle>()?);
+        rest = rest.cdr::<Value>()?;
     }
     Ok(result)
 }
@@ -564,19 +460,7 @@ fn fd_fairy_up_connect(path: String) -> Result<Conn> {
 
     // A wedged peer must not block Emacs forever in a synchronous send.
     // Best effort: some platforms may reject this, and that is fine.
-    let tv = libc::timeval {
-        tv_sec: 2,
-        tv_usec: 0,
-    };
-    unsafe {
-        libc::setsockopt(
-            stream.as_raw_fd(),
-            libc::SOL_SOCKET,
-            libc::SO_SNDTIMEO,
-            &tv as *const _ as *const libc::c_void,
-            size_of::<libc::timeval>() as libc::socklen_t,
-        );
-    }
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 
     Ok(Conn {
         stream: Mutex::new(Some(stream)),
@@ -622,16 +506,17 @@ fn fd_fairy_up_start(env: &Env, conn: &Conn, pipe_process: Value<'_>) -> Result<
 
 /// Send DATA, with FDS attached as `SCM_RIGHTS` ancillary data.
 ///
-/// FDS is a list of integers; the Lisp facade converts fd handles first.
-/// The caller keeps ownership of the descriptors.
+/// FDS is a list of fd handles.  The caller keeps ownership of the
+/// descriptors.
 #[defun]
 fn fd_fairy_up_send(conn: &Conn, data: Value<'_>, fds: Value<'_>) -> Result<()> {
     if !conn.live() {
         return Err(io::Error::new(io::ErrorKind::NotConnected, "process is closed").into());
     }
     let bytes = lisp_string_bytes(data)?;
-    let fds = lisp_fd_list(fds)?;
-    conn.send(&bytes, &fds)?;
+    let guards = lisp_fd_handles(fds)?;
+    let handles: Vec<&FdHandle> = guards.iter().map(|guard| &**guard).collect();
+    conn.send(&bytes, &handles)?;
     Ok(())
 }
 
@@ -691,20 +576,11 @@ fn fd_fairy_up_live_p(conn: &Conn) -> Result<bool> {
     Ok(conn.live())
 }
 
-/// Open PATH and return an owned fd handle.
+/// Open PATH read-write and return an owned fd handle.
 #[defun(user_ptr)]
 fn fd_fairy_up_open_file(path: String) -> Result<FdHandle> {
-    let c_path = CString::new(path).map_err(|_| {
-        io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte")
-    })?;
-    let fd = unsafe { libc::open(c_path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error().into());
-    }
-    Ok(FdHandle {
-        fd,
-        closed: AtomicBool::new(false),
-    })
+    let file = OpenOptions::new().read(true).write(true).open(&path)?;
+    Ok(FdHandle::from_file(file))
 }
 
 /// Write DATA to the descriptor at OFFSET using pwrite.

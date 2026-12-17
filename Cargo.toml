@@ -10,7 +10,13 @@ crate-type = ["cdylib"]
 
 [dependencies]
 emacs = { version = "0.23", features = ["emacs-28"] }
-libc = "0.2"
+rustix = { version = "1.1", features = ["net"] }
+
+[lints.rust]
+# `deny` rather than `forbid`: `#[defun]` expands to a `ctor` registration that
+# carries `#[allow(unsafe_code)]`, and `forbid` rejects any override, even in a
+# macro expansion.  No hand-written unsafe is allowed in this crate.
+unsafe_code = "deny"
 
 [profile.release]
 lto = true

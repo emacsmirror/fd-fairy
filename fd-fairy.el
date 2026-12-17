@@ -424,14 +424,6 @@ If the facade has been garbage-collected, delete the orphaned pipe."
        (let ((handle (fd-fairy-process-handle proc)))
          (and handle (fd-fairy-up-live-p handle)))))
 
-(defun fd-fairy-process--fd-number (fd)
-  "Return the integer descriptor for FD, which may be a handle or an integer."
-  (cond
-   ((integerp fd) fd)
-   ((fd-fairy-up-fd-p fd) (fd-fairy-up-fd-number fd))
-   (t (signal 'wrong-type-argument
-              (list 'integer-or-fd-handle-p fd)))))
-
 (defun fd-fairy-process--dispatch (proc bytes fds)
   "Deliver BYTES and FDS to PROC's filter or buffer."
   (let ((filter (fd-fairy-process-filter proc))
@@ -532,9 +524,8 @@ This is the `accept-process-output' analogue for unix-domain processes."
   "Send DATA over PROC, attaching FDS to the same sendmsg call.
 
 DATA must be a unibyte string.  FDS is a list of fd handles (as returned by
-`fd-fairy-process-open-file' or received by a filter) or raw integer
-descriptors.  Ownership of the descriptors remains with the caller; this
-function does not close them.
+`fd-fairy-process-open-file' or received by a filter).  Ownership of the
+descriptors remains with the caller.  This function does not close them.
 
 There is no equivalent of `process-send-string' for this object; use this
 function instead."
@@ -544,9 +535,10 @@ function instead."
     (error "Process %s is not running" (fd-fairy-process-name proc)))
   (unless (stringp data)
     (signal 'wrong-type-argument (list 'stringp data)))
-  (fd-fairy-up-send (fd-fairy-process-handle proc)
-           data
-           (mapcar #'fd-fairy-process--fd-number fds))
+  (dolist (fd fds)
+    (unless (fd-fairy-up-fd-p fd)
+      (signal 'wrong-type-argument (list 'fd-fairy-process-fd-p fd))))
+  (fd-fairy-up-send (fd-fairy-process-handle proc) data fds)
   nil)
 
 (defun fd-fairy-process-close (proc)
